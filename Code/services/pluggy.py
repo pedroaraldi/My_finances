@@ -104,6 +104,7 @@ def carregar_transacoes():
                     "data": t.get("date"),
                     "descricao": t.get("description"),
                     "valor": t.get("amount"),
+                    "categoria_pluggy": t.get("category"),
                     "banco": banco,
                     "conta": conta.get("type"),
                     "account_id": account_id

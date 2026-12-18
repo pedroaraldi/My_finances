@@ -1,10 +1,13 @@
 import sqlite3
+from datetime import date
 
 DB = "financas.db"
 
 
 def conectar():
-    return sqlite3.connect(DB)
+    conn = sqlite3.connect(DB)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def inicializar():
@@ -21,47 +24,95 @@ def inicializar():
             categoria TEXT PRIMARY KEY,
             valor REAL NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS categorias (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nome TEXT NOT NULL,
+            pai_id INTEGER NOT NULL DEFAULT 0,
+            origem TEXT NOT NULL DEFAULT 'manual',
+            UNIQUE (nome, pai_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS provisoes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            descricao TEXT NOT NULL,
+            tipo TEXT NOT NULL,
+            valor REAL NOT NULL,
+            categoria TEXT,
+            subcategoria TEXT,
+            recorrencia TEXT NOT NULL,
+            dia INTEGER,
+            data TEXT,
+            inicio TEXT NOT NULL,
+            origem_transacao_id TEXT UNIQUE
+        );
         """)
 
+        colunas = [
+            r["name"]
+            for r in conn.execute("PRAGMA table_info(classificacoes)")
+        ]
+        if "subcategoria" not in colunas:
+            conn.execute(
+                "ALTER TABLE classificacoes ADD COLUMN subcategoria TEXT"
+            )
+
+
+# ---------- classificações ----------
 
 def salvar_classificacao(
     transacao_id,
     categoria,
+    subcategoria,
     pessoa,
     reembolsavel
 ):
     with conectar() as conn:
         conn.execute("""
             INSERT INTO classificacoes
-            (transacao_id, categoria, pessoa, reembolsavel)
-            VALUES (?, ?, ?, ?)
+            (transacao_id, categoria, subcategoria, pessoa, reembolsavel)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(transacao_id)
             DO UPDATE SET
                 categoria = excluded.categoria,
+                subcategoria = excluded.subcategoria,
                 pessoa = excluded.pessoa,
                 reembolsavel = excluded.reembolsavel
         """, (
             transacao_id,
             categoria,
+            subcategoria,
             pessoa,
             int(reembolsavel)
         ))
 
 
+def remover_classificacao(transacao_id):
+    with conectar() as conn:
+        conn.execute(
+            "DELETE FROM classificacoes WHERE transacao_id = ?",
+            (transacao_id,)
+        )
+
+
 def buscar_classificacoes():
     with conectar() as conn:
         cursor = conn.execute(
-            "SELECT * FROM classificacoes"
+            "SELECT transacao_id, categoria, subcategoria, "
+            "pessoa, reembolsavel FROM classificacoes"
         )
         return {
-            row[0]: {
-                "categoria": row[1],
-                "pessoa": row[2],
-                "reembolsavel": bool(row[3])
+            row["transacao_id"]: {
+                "categoria": row["categoria"],
+                "subcategoria": row["subcategoria"],
+                "pessoa": row["pessoa"],
+                "reembolsavel": bool(row["reembolsavel"])
             }
             for row in cursor.fetchall()
         }
 
+
+# ---------- metas ----------
 
 def salvar_meta(categoria, valor):
     with conectar() as conn:
@@ -75,8 +126,175 @@ def salvar_meta(categoria, valor):
 
 def buscar_metas():
     with conectar() as conn:
-        return dict(
-            conn.execute(
+        return {
+            r["categoria"]: r["valor"]
+            for r in conn.execute(
                 "SELECT categoria, valor FROM metas"
             ).fetchall()
+        }
+
+
+# ---------- categorias e subcategorias ----------
+
+def garantir_categorias(nomes, origem="manual"):
+    with conectar() as conn:
+        for nome in nomes:
+            if nome is None:
+                continue
+            nome = str(nome).strip()
+            if not nome or nome == "Pendente":
+                continue
+            conn.execute(
+                "INSERT OR IGNORE INTO categorias "
+                "(nome, pai_id, origem) VALUES (?, 0, ?)",
+                (nome, origem)
+            )
+
+
+def criar_categoria(nome, pai_id=0):
+    nome = (nome or "").strip()
+    if not nome:
+        return False
+    try:
+        with conectar() as conn:
+            conn.execute(
+                "INSERT INTO categorias (nome, pai_id, origem) "
+                "VALUES (?, ?, 'manual')",
+                (nome, pai_id)
+            )
+        return True
+    except sqlite3.IntegrityError:
+        return False
+
+
+def excluir_categoria(categoria_id):
+    with conectar() as conn:
+        conn.execute(
+            "DELETE FROM categorias WHERE pai_id = ?",
+            (categoria_id,)
         )
+        conn.execute(
+            "DELETE FROM categorias WHERE id = ?",
+            (categoria_id,)
+        )
+
+
+def listar_categorias():
+    with conectar() as conn:
+        return [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, nome, pai_id, origem "
+                "FROM categorias ORDER BY nome"
+            ).fetchall()
+        ]
+
+
+def mapa_categorias():
+    mapa = {}
+    todas = listar_categorias()
+    for c in todas:
+        if c["pai_id"] == 0:
+            mapa[c["nome"]] = [
+                s["nome"] for s in todas if s["pai_id"] == c["id"]
+            ]
+    return mapa
+
+
+# ---------- provisões ----------
+
+def criar_provisao(
+    descricao,
+    tipo,
+    valor,
+    categoria,
+    subcategoria,
+    recorrencia,
+    dia=None,
+    data=None
+):
+    with conectar() as conn:
+        conn.execute("""
+            INSERT INTO provisoes
+            (descricao, tipo, valor, categoria, subcategoria,
+             recorrencia, dia, data, inicio)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            descricao,
+            tipo,
+            valor,
+            categoria,
+            subcategoria,
+            recorrencia,
+            dia,
+            data.isoformat() if data else None,
+            date.today().isoformat()
+        ))
+
+
+def listar_provisoes():
+    with conectar() as conn:
+        return [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM provisoes ORDER BY id"
+            ).fetchall()
+        ]
+
+
+def excluir_provisao(provisao_id):
+    with conectar() as conn:
+        conn.execute(
+            "DELETE FROM provisoes WHERE id = ?",
+            (provisao_id,)
+        )
+
+
+def buscar_reembolso(transacao_id):
+    with conectar() as conn:
+        r = conn.execute(
+            "SELECT valor, data FROM provisoes "
+            "WHERE origem_transacao_id = ?",
+            (transacao_id,)
+        ).fetchone()
+        return dict(r) if r else None
+
+
+def sincronizar_reembolso(
+    transacao_id,
+    reembolsavel,
+    descricao=None,
+    valor=0.0,
+    categoria=None,
+    subcategoria=None,
+    data_prevista=None
+):
+    with conectar() as conn:
+        if not reembolsavel:
+            conn.execute(
+                "DELETE FROM provisoes WHERE origem_transacao_id = ?",
+                (transacao_id,)
+            )
+            return
+
+        conn.execute("""
+            INSERT INTO provisoes
+            (descricao, tipo, valor, categoria, subcategoria,
+             recorrencia, data, inicio, origem_transacao_id)
+            VALUES (?, 'Entrada', ?, ?, ?, 'Única', ?, ?, ?)
+            ON CONFLICT(origem_transacao_id)
+            DO UPDATE SET
+                descricao = excluded.descricao,
+                valor = excluded.valor,
+                categoria = excluded.categoria,
+                subcategoria = excluded.subcategoria,
+                data = excluded.data
+        """, (
+            f"Reembolso: {descricao}",
+            valor,
+            categoria,
+            subcategoria,
+            data_prevista.isoformat(),
+            date.today().isoformat(),
+            transacao_id
+        ))
