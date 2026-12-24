@@ -142,8 +142,8 @@ df["categoria_pluggy"] = df["categoria_original"].map(traduzir)
 # Fora do DRE e das metas:
 # - cartão de crédito: só os positivos que são pagamento de fatura.
 #   Todo lançamento negativo do cartão entra, com ou sem categoria.
-# - conta corrente: pagamento de fatura e transferência entre contas
-#   da mesma titularidade.
+# - conta corrente: pagamento de fatura (pela categoria ou pelo texto
+#   da descrição) e transferência entre contas da mesma titularidade.
 eh_credito = df["tipo_conta"] == "Crédito"
 
 pagamento_cartao = (
@@ -159,13 +159,30 @@ pagamento_cartao = (
     )
 )
 
+texto_lancamento = (
+    df["descricao"].fillna("").astype(str)
+    + " "
+    + df["operacao"].fillna("").astype(str)
+).str.lower()
+
+pagamento_fatura_na_conta = ~eh_credito & (
+    texto_lancamento.str.contains(
+        r"(?:pag\w*|pgto|pagto).{0,25}(?:fatura|cart[aã]o)",
+        regex=True
+    )
+    | texto_lancamento.str.contains(
+        r"fatura.{0,25}(?:pag\w*|pgto|pagto)",
+        regex=True
+    )
+)
+
 saida_conta_ignorada = (
     ~eh_credito
     & (
         (df["categoria_original"] == "Credit card payment")
         | df["categoria_original"].str.startswith("Same person transfer")
     )
-)
+) | pagamento_fatura_na_conta
 
 df["ignorar"] = pagamento_cartao | saida_conta_ignorada
 
@@ -351,21 +368,40 @@ if pagina == "📊 DRE":
 
     st.title("📊 DRE do mês")
     st.caption(
-        f"{int(mes):02d}/{int(ano)} · entradas, menos cartões e "
-        f"despesas da conta, até o saldo · cartão: {modo_cartao.lower()}"
-        f" · fatura no mês do {mes_fatura.lower()}"
+        f"{int(mes):02d}/{int(ano)} · entradas, menos cartões, "
+        f"parcelas e despesas da conta, até o saldo · cartão: "
+        f"{modo_cartao.lower()} · fatura no mês do {mes_fatura.lower()}"
     )
 
     base, banco_f, conta_f = filtros_topo(df_mes, "dre")
 
-    extras = st.multiselect(
+    x1, x2 = st.columns(2)
+
+    extras = x1.multiselect(
         "Ignorar categorias no DRE (além de fatura e transferência "
         "da mesma titularidade)",
         cats
     )
+    termos_txt = x2.text_input(
+        "Ignorar lançamentos que contenham (separe por vírgula)",
+        placeholder="ex.: nu pagamentos, fatura"
+    )
 
     base = base.copy()
     base["ignorar"] = base["ignorar"] | base["categoria"].isin(extras)
+
+    termos = [
+        t.strip().lower() for t in termos_txt.split(",") if t.strip()
+    ]
+
+    if termos:
+        texto_base = base["descricao"].fillna("").str.lower()
+        mascara = pd.Series(False, index=base.index)
+
+        for t in termos:
+            mascara = mascara | texto_base.str.contains(t, regex=False)
+
+        base["ignorar"] = base["ignorar"] | mascara
 
     prov_ent = {}
     prov_sai = {}
@@ -402,7 +438,13 @@ if pagina == "📊 DRE":
     }
 
     if "dre_exp" not in st.session_state:
-        st.session_state["dre_exp"] = set(todos_blocos)
+        st.session_state["dre_exp"] = set()
+
+    # Blocos que aparecem pela primeira vez já entram expandidos.
+    vistos = st.session_state.setdefault("dre_blocos_vistos", set())
+    novos_blocos = todos_blocos - vistos
+    st.session_state["dre_exp"] |= novos_blocos
+    vistos |= novos_blocos
 
     expandidos = st.session_state["dre_exp"]
 
@@ -679,9 +721,10 @@ if pagina == "📊 DRE":
                 use_container_width=True
             )
             st.caption(
-                "A comparação só vale para o mês da fatura aberta. "
-                "Se a diferença não for zero, veja os lançamentos abaixo: "
-                "status PENDING é compra ainda na fatura aberta."
+                "A comparação só vale para o mês da fatura aberta e "
+                "soma compras e parcelas do cartão. Se a diferença não "
+                "for zero, veja os lançamentos abaixo: status PENDING é "
+                "compra ainda na fatura aberta."
             )
 
         if st.checkbox("Ver lançamentos do cartão neste mês"):

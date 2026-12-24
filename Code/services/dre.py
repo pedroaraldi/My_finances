@@ -5,7 +5,7 @@ def _linhas_categoria(dados, bloco, mostrar_sub, sem_sub):
     linhas = []
 
     por_cat = (
-        dados.groupby("categoria")["valor"]
+        dados.groupby("categoria", dropna=False)["valor"]
         .sum()
         .sort_values(key=lambda s: s.abs(), ascending=False)
     )
@@ -16,7 +16,7 @@ def _linhas_categoria(dados, bloco, mostrar_sub, sem_sub):
         if mostrar_sub:
             subs = (
                 dados[dados["categoria"] == cat]
-                .groupby("subcategoria")["valor"]
+                .groupby("subcategoria", dropna=False)["valor"]
                 .sum()
                 .sort_values(key=lambda s: s.abs(), ascending=False)
             )
@@ -47,17 +47,26 @@ def _linhas_dict(dicionario, sinal, bloco):
     ]
 
 
+def _eh_parcela(d):
+    if "parcela" not in d.columns:
+        return pd.Series(False, index=d.index)
+    return d["parcela"].fillna("").astype(str).ne("")
+
+
 def detalhar(df, bloco, categoria=None, subcategoria=None):
     d = df[~df["ignorar"]]
     credito = d["tipo_conta"] == "Crédito"
+    parcela = _eh_parcela(d)
 
     if bloco == "ENTRADAS":
         d = d[(d["valor"] > 0) & ~credito]
     elif bloco == "CORRENTE":
         d = d[(d["valor"] < 0) & ~credito]
+    elif bloco == "PARCELAS":
+        d = d[credito & parcela]
     elif bloco and bloco.startswith("CARTAO|"):
         banco = bloco.split("|", 1)[1]
-        d = d[credito & (d["banco"] == banco)]
+        d = d[credito & ~parcela & (d["banco"] == banco)]
     else:
         return d.iloc[0:0]
 
@@ -82,6 +91,7 @@ def montar_dre(
 
     d = df[~df["ignorar"]]
     credito = d["tipo_conta"] == "Crédito"
+    parcela = _eh_parcela(d)
 
     linhas = []
 
@@ -94,8 +104,10 @@ def montar_dre(
 
     saldo = total_entradas
 
-    for banco in sorted(d.loc[credito, "banco"].dropna().unique()):
-        cartao = d[credito & (d["banco"] == banco)]
+    avista = d[credito & ~parcela]
+
+    for banco in sorted(avista["banco"].dropna().unique()):
+        cartao = avista[avista["banco"] == banco]
         total = cartao["valor"].sum()
         saldo += total
         bloco = f"CARTAO|{banco}"
@@ -108,6 +120,23 @@ def montar_dre(
             None
         ))
         linhas += _linhas_categoria(cartao, bloco, mostrar_sub, sem_sub)
+
+    parcelas = d[credito & parcela]
+
+    if not parcelas.empty:
+        total_parcelas = parcelas["valor"].sum()
+        saldo += total_parcelas
+        linhas.append((
+            "titulo",
+            "PARCELAS",
+            total_parcelas,
+            "PARCELAS",
+            None,
+            None
+        ))
+        linhas += _linhas_categoria(
+            parcelas, "PARCELAS", mostrar_sub, sem_sub
+        )
 
     corrente = d[(d["valor"] < 0) & ~credito]
     total_corrente = corrente["valor"].sum()
