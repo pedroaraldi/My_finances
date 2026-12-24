@@ -118,24 +118,34 @@ df["categoria_original"] = (
 df["categoria_pluggy"] = df["categoria_original"].map(traduzir)
 
 # Fora do DRE e das metas:
-# - pagamento de fatura (na conta e no cartão);
-# - transferências entre contas da mesma titularidade;
-# - créditos do cartão que não são estorno nem cashback.
+# - cartão de crédito: só os positivos que são pagamento de fatura.
+#   Todo lançamento negativo do cartão entra, com ou sem categoria.
+# - conta corrente: pagamento de fatura e transferência entre contas
+#   da mesma titularidade.
 eh_credito = df["tipo_conta"] == "Crédito"
 
-df["ignorar"] = (
-    (df["categoria_original"] == "Credit card payment")
-    | df["categoria_original"].str.startswith("Same person transfer")
-    | (
-        eh_credito
-        & df["operacao"].isin(["PAGAMENTO", "PAGAMENTO_FATURA"])
-    )
-    | (
-        eh_credito
-        & (df["tipo_mov"] == "CREDIT")
-        & ~df["operacao"].isin(["ESTORNO", "CASHBACK"])
+pagamento_cartao = (
+    eh_credito
+    & (df["valor"] > 0)
+    & (
+        (df["categoria_original"] == "Credit card payment")
+        | df["operacao"].isin(["PAGAMENTO", "PAGAMENTO_FATURA"])
+        | df["descricao"].fillna("").str.contains(
+            "pagamento",
+            case=False
+        )
     )
 )
+
+saida_conta_ignorada = (
+    ~eh_credito
+    & (
+        (df["categoria_original"] == "Credit card payment")
+        | df["categoria_original"].str.startswith("Same person transfer")
+    )
+)
+
+df["ignorar"] = pagamento_cartao | saida_conta_ignorada
 
 classificacoes = db.buscar_classificacoes()
 
@@ -162,6 +172,7 @@ df["categoria"] = [
     categoria_final(i, p)
     for i, p in zip(df["id"], df["categoria_pluggy"])
 ]
+df["categoria"] = df["categoria"].fillna(SEM_CAT)
 
 df["subcategoria"] = df["id"].map(
     lambda x: (classificacoes.get(x) or {}).get("subcategoria") or SEM_SUB
@@ -451,6 +462,49 @@ if pagina == "📊 DRE":
                 )
 
     with st.expander("🔎 Conferir cartão com a fatura da Pluggy"):
+        cartao_total = df[df["tipo_conta"] == "Crédito"]
+
+        if cartao_total.empty:
+            st.warning(
+                "Nenhum lançamento de conta de crédito foi carregado "
+                "da Pluggy."
+            )
+        else:
+            st.caption(
+                f"{len(cartao_total)} lançamentos de cartão carregados, "
+                f"de {cartao_total['data'].min()} até "
+                f"{cartao_total['data'].max()}."
+            )
+
+        cartao_mes_resumo = df_mes[df_mes["tipo_conta"] == "Crédito"]
+
+        if not cartao_mes_resumo.empty:
+            resumo = (
+                cartao_mes_resumo.assign(
+                    sinal=cartao_mes_resumo["valor"].map(
+                        lambda v: (
+                            "Negativos (compras)" if v < 0
+                            else "Positivos (pagamentos e estornos)"
+                        )
+                    ),
+                    situacao=cartao_mes_resumo["ignorar"].map(
+                        lambda i: "Ignorado" if i else "Considerado"
+                    )
+                )
+                .groupby(["sinal", "situacao"])
+                .agg(qtd=("id", "count"), total=("valor", "sum"))
+                .reset_index()
+            )
+            resumo["total"] = resumo["total"].map(moeda)
+            resumo.columns = [
+                "Sinal", "Situação", "Lançamentos", "Total"
+            ]
+            st.dataframe(
+                resumo,
+                hide_index=True,
+                use_container_width=True
+            )
+
         try:
             cartoes = carregar_cartoes()
         except Exception as erro:
@@ -497,9 +551,9 @@ if pagina == "📊 DRE":
         if st.checkbox("Ver lançamentos do cartão neste mês"):
             cartao_mes = df_mes[df_mes["tipo_conta"] == "Crédito"]
             st.caption(
-                "'Movimento (Pluggy)' é o campo type da Pluggy: DEBIT é "
-                "dinheiro saindo (compra) e CREDIT é dinheiro entrando "
-                "(pagamento, estorno). Não é o tipo da conta."
+                "'Movimento (Pluggy)' é o campo type da Pluggy. No "
+                "cartão ele não é usado para decidir nada: o que vale é "
+                "o sinal do valor."
             )
             st.dataframe(
                 cartao_mes[
