@@ -6,13 +6,14 @@ from datetime import date, timedelta
 from services.pluggy import (
     carregar_transacoes,
     carregar_cartoes,
+    carregar_saldos,
     carregar_traducoes_pluggy,
     carregar_investimentos
 )
 from services import database as db
 from services.provisoes import ocorrencias_mes, proximas
 from services.dre import montar_dre, detalhar
-from services.parcelas import marcar_parcelas, projetar
+from services.parcelas import marcar_parcelas, projetar, normalizar
 from services.investimentos import (
     nome_tipo,
     nome_subtipo,
@@ -28,6 +29,14 @@ st.set_page_config(
 
 SEM_CAT = "Sem categoria"
 SEM_SUB = "(sem subcategoria)"
+
+COLUNAS_EDITAVEIS = [
+    "Reembolsável",
+    "Categoria",
+    "Subcategoria",
+    "Pessoa",
+    "Restaurar"
+]
 
 
 def moeda(valor):
@@ -52,11 +61,8 @@ pagina = st.sidebar.radio(
     [
         "📊 DRE",
         "💳 Gastos",
-        "🏷️ Ajuste",
-        "🗂️ Categorias",
         "🗃️ Cadastros",
         "🧾 Provisões",
-        "🎯 Metas",
         "📈 Investimentos",
         "📅 Agenda"
     ]
@@ -65,6 +71,7 @@ pagina = st.sidebar.radio(
 if st.sidebar.button("🔄 Atualizar dados"):
     carregar_transacoes.clear()
     carregar_cartoes.clear()
+    carregar_saldos.clear()
     carregar_investimentos.clear()
     carregar_traducoes_pluggy.clear()
     st.rerun()
@@ -113,6 +120,22 @@ if incluir_parcelas:
 
     if not projetadas.empty:
         df = pd.concat([df, projetadas], ignore_index=True)
+
+# Chave da compra parcelada: todas as parcelas da mesma compra (reais e
+# projetadas) compartilham a chave, e o ajuste vale para a compra toda.
+df["compra_chave"] = [
+    (
+        f"compra|{a}|{normalizar(d)}|{int(t)}|{int(abs(v))}"
+        if pd.notna(n) and pd.notna(t) else ""
+    )
+    for a, d, t, v, n in zip(
+        df["account_id"],
+        df["descricao"],
+        df["parcela_t"],
+        df["valor"],
+        df["parcela_n"]
+    )
+]
 
 # ---------- tradução padronizada das categorias da Pluggy ----------
 # Prioridade: sua tradução > tradução oficial da Pluggy > nome original.
@@ -200,43 +223,49 @@ db.garantir_categorias(nomes_manuais, "manual")
 db.limpar_categorias_pluggy(nomes_pluggy | nomes_manuais)
 
 
-def classificacao_de(transacao_id, origem_id):
-    # Parcela projetada herda a classificação da parcela real de origem.
+def classificacao_de(transacao_id, origem_id, compra_chave=""):
+    # Prioridade: ajuste da compra parcelada, depois da transação, depois
+    # da parcela real de origem (para parcelas projetadas).
     return (
-        classificacoes.get(transacao_id)
+        (classificacoes.get(compra_chave) if compra_chave else None)
+        or classificacoes.get(transacao_id)
         or classificacoes.get(origem_id)
         or {}
     )
 
 
-def categoria_final(transacao_id, origem_id, categoria_pluggy):
-    c = classificacao_de(transacao_id, origem_id)
+def categoria_final(transacao_id, origem_id, compra_chave, categoria_pluggy):
+    c = classificacao_de(transacao_id, origem_id, compra_chave)
     if c.get("categoria") and c["categoria"] != "Pendente":
         return traduzir(c["categoria"])
     return categoria_pluggy
 
 
 df["categoria"] = [
-    categoria_final(i, o, p)
-    for i, o, p in zip(
-        df["id"], df["origem_id"], df["categoria_pluggy"]
+    categoria_final(i, o, k, p)
+    for i, o, k, p in zip(
+        df["id"],
+        df["origem_id"],
+        df["compra_chave"],
+        df["categoria_pluggy"]
     )
 ]
 df["categoria"] = df["categoria"].fillna(SEM_CAT)
 
 df["subcategoria"] = [
-    classificacao_de(i, o).get("subcategoria") or SEM_SUB
-    for i, o in zip(df["id"], df["origem_id"])
+    classificacao_de(i, o, k).get("subcategoria") or SEM_SUB
+    for i, o, k in zip(df["id"], df["origem_id"], df["compra_chave"])
 ]
 
 df["pessoa"] = [
-    classificacao_de(i, o).get("pessoa") or "Sozinho"
-    for i, o in zip(df["id"], df["origem_id"])
+    classificacao_de(i, o, k).get("pessoa") or "Sozinho"
+    for i, o, k in zip(df["id"], df["origem_id"], df["compra_chave"])
 ]
 
-df["reembolsavel"] = df["id"].map(
-    lambda x: (classificacoes.get(x) or {}).get("reembolsavel", False)
-)
+df["reembolsavel"] = [
+    bool(classificacao_de(i, o, k).get("reembolsavel", False))
+    for i, o, k in zip(df["id"], df["origem_id"], df["compra_chave"])
+]
 
 st.sidebar.divider()
 
@@ -384,6 +413,116 @@ def filtros_topo(base, chave):
     return base, banco, conta
 
 
+def aplicar_edicoes(original, editado, col_valor):
+    """Grava só as linhas que mudaram. Retorna (salvos, avisos)."""
+    salvos = 0
+    invalidos = []
+
+    for id_, novo in editado.iterrows():
+        antigo = original.loc[id_]
+
+        if all(
+            str(novo[c]) == str(antigo[c]) for c in COLUNAS_EDITAVEIS
+        ):
+            continue
+
+        if novo["Restaurar"]:
+            db.remover_classificacao(id_)
+            db.sincronizar_reembolso(id_, False)
+            salvos += 1
+            continue
+
+        cat_novo = novo["Categoria"]
+        sub_novo = novo["Subcategoria"]
+
+        if (
+            sub_novo != SEM_SUB
+            and sub_novo not in mapa.get(cat_novo, [])
+        ):
+            invalidos.append(
+                f'{antigo["Descrição"]}: "{sub_novo}" não '
+                f'pertence a "{cat_novo}"'
+            )
+            continue
+
+        sub_valor = None if sub_novo == SEM_SUB else sub_novo
+        pessoa_nova = (novo["Pessoa"] or "").strip() or "Sozinho"
+
+        db.salvar_classificacao(
+            id_,
+            cat_novo,
+            sub_valor,
+            pessoa_nova,
+            bool(novo["Reembolsável"])
+        )
+
+        if novo["Reembolsável"]:
+            existente = db.buscar_reembolso(id_)
+            valor_r = (
+                existente["valor"]
+                if existente else abs(float(antigo[col_valor]))
+            )
+            data_r = (
+                date.fromisoformat(existente["data"])
+                if existente else hoje + timedelta(days=30)
+            )
+            db.sincronizar_reembolso(
+                id_,
+                True,
+                antigo["Descrição"],
+                valor_r,
+                cat_novo,
+                sub_valor,
+                data_r
+            )
+        elif antigo["Reembolsável"]:
+            db.sincronizar_reembolso(id_, False)
+
+        salvos += 1
+
+    return salvos, invalidos
+
+
+def finalizar_salvamento(salvos, invalidos):
+    for aviso in invalidos:
+        st.warning(aviso)
+
+    if salvos:
+        st.session_state["ajuste_v"] = (
+            st.session_state.get("ajuste_v", 0) + 1
+        )
+        st.session_state["ajuste_msg"] = f"{salvos} item(ns) salvo(s)."
+
+        if not invalidos:
+            st.rerun()
+    elif not invalidos:
+        st.info("Nenhuma alteração para salvar.")
+
+
+def config_classificacao(opcoes_cat, opcoes_sub):
+    return {
+        "Reembolsável": st.column_config.CheckboxColumn("Reembolsável"),
+        "Categoria": st.column_config.SelectboxColumn(
+            "Categoria",
+            options=opcoes_cat,
+            required=True
+        ),
+        "Subcategoria": st.column_config.SelectboxColumn(
+            "Subcategoria",
+            options=opcoes_sub,
+            required=True
+        ),
+        "Pessoa": st.column_config.TextColumn("Pessoa"),
+        "Restaurar": st.column_config.CheckboxColumn(
+            "Restaurar Pluggy",
+            help=(
+                "Marque para apagar o ajuste e voltar à categoria "
+                "original da Pluggy."
+            )
+        )
+    }
+
+
 if pagina == "📊 DRE":
 
     st.title("📊 DRE do mês")
@@ -440,10 +579,30 @@ if pagina == "📊 DRE":
         SEM_SUB
     )
 
-    m1, m2, m3 = st.columns(3)
+    try:
+        saldos_contas = carregar_saldos()
+    except Exception:
+        saldos_contas = pd.DataFrame()
+
+    m1, m2, m3, m4 = st.columns(4)
     m1.metric("Entradas", moeda(total_entradas))
     m2.metric("Saldo do mês", moeda(saldo))
     m3.metric("Saldo projetado", moeda(saldo_proj))
+
+    if saldos_contas.empty:
+        m4.metric("Saldo em conta corrente", "—")
+    else:
+        m4.metric(
+            "Saldo em conta corrente",
+            moeda(saldos_contas["saldo"].sum())
+        )
+        por_banco_saldo = saldos_contas.groupby("banco")["saldo"].sum()
+        st.caption(
+            "Saldo atual por banco: "
+            + " · ".join(
+                f"{b} {moeda(v)}" for b, v in por_banco_saldo.items()
+            )
+        )
 
     # ---------- grupos expansíveis (+/-) ----------
     blocos_com_filhos = set(
@@ -785,54 +944,220 @@ if pagina == "📊 DRE":
 
 elif pagina == "💳 Gastos":
 
-    st.title("💳 Movimentações")
-
-    dados, _, _ = filtros_topo(df_mes, "gastos")
-
-    g1, g2 = st.columns(2)
-
-    categoria = g1.selectbox(
-        "Categoria",
-        ["Todas"] + cats
+    st.title("💳 Gastos")
+    st.caption(
+        f"{int(mes):02d}/{int(ano)} · veja os gastos e ajuste direto na "
+        "tabela, depois clique em Salvar. Nas parcelas, o ajuste vale "
+        "para a compra inteira."
     )
 
-    subs_filtro = (
-        ["Todas"] + mapa.get(categoria, []) + [SEM_SUB]
-        if categoria != "Todas" else ["Todas"]
-    )
-    subcategoria = g2.selectbox("Subcategoria", subs_filtro)
+    mensagem = st.session_state.pop("ajuste_msg", None)
 
-    if categoria != "Todas":
-        dados = dados[dados["categoria"] == categoria]
+    if mensagem:
+        st.success(mensagem)
 
-    if subcategoria != "Todas":
-        dados = dados[dados["subcategoria"] == subcategoria]
+    base, _, _ = filtros_topo(df_mes, "gastos")
 
-    st.dataframe(
-        dados[
-            [
-                "data",
-                "descricao",
-                "valor",
-                "parcela",
-                "projetada",
-                "banco",
-                "tipo_conta",
-                "categoria",
-                "subcategoria",
-                "pessoa",
-                "reembolsavel",
-                "ignorar"
-            ]
-        ].sort_values("data", ascending=False),
-        hide_index=True,
-        use_container_width=True
+    f1, f2, f3, f4 = st.columns(4)
+    busca = f1.text_input("Buscar na descrição")
+    filtro_cat = f2.selectbox("Categoria atual", ["Todas"] + cats)
+    so_saidas = f3.checkbox("Só saídas", value=True)
+    ver_ignorados = f4.checkbox(
+        "Mostrar ignorados",
+        value=False,
+        help=(
+            "Pagamento de fatura e transferência entre contas da mesma "
+            "titularidade, que ficam fora do DRE."
+        )
     )
 
+    if so_saidas:
+        base = base[base["valor"] < 0]
+
+    if not ver_ignorados:
+        base = base[~base["ignorar"]]
+
+    if busca:
+        base = base[
+            base["descricao"]
+            .fillna("")
+            .str.contains(busca, case=False, regex=False)
+        ]
+
+    if filtro_cat != "Todas":
+        base = base[base["categoria"] == filtro_cat]
+
+    todas_subs = sorted({s for lista in mapa.values() for s in lista})
+    opcoes_cat = sorted(set(cats) | set(base["categoria"]))
+    opcoes_sub = [SEM_SUB] + sorted(
+        (set(todas_subs) | set(base["subcategoria"])) - {SEM_SUB}
+    )
+    config_comum = config_classificacao(opcoes_cat, opcoes_sub)
+    versao = st.session_state.get("ajuste_v", 0)
+
+    tem_parcela = base["parcela"].fillna("") != ""
+    avista = base[~tem_parcela].sort_values("data", ascending=False)
+    parcelado = base[tem_parcela]
+
+    # ---------------- tabela à vista ----------------
+    st.subheader(f"À vista · {len(avista)} lançamentos")
+
+    if avista.empty:
+        st.info("Nenhum lançamento à vista com esses filtros.")
+    else:
+        tab_avista = pd.DataFrame(
+            {
+                "Reembolsável": avista["reembolsavel"].astype(bool).values,
+                "Data": avista["data"].astype(str).values,
+                "Banco": avista["banco"].values,
+                "Conta": avista["tipo_conta"].values,
+                "Descrição": avista["descricao"].fillna("").values,
+                "Valor": avista["valor"].values,
+                "Categoria": avista["categoria"].values,
+                "Subcategoria": avista["subcategoria"].values,
+                "Pessoa": avista["pessoa"].values,
+                "Restaurar": False
+            },
+            index=avista["id"].astype(str).values
+        )
+
+        st.caption(f"Total à vista: {moeda(avista['valor'].sum())}")
+
+        with st.form("form_avista"):
+            editado_avista = st.data_editor(
+                tab_avista,
+                key=f"avista_{versao}_{abs(hash(tuple(tab_avista.index)))}",
+                hide_index=True,
+                use_container_width=True,
+                height=min(600, 35 * (len(tab_avista) + 1) + 3),
+                disabled=[
+                    "Data", "Banco", "Conta", "Descrição", "Valor"
+                ],
+                column_config={
+                    **config_comum,
+                    "Valor": st.column_config.NumberColumn(
+                        "Valor",
+                        format="R$ %.2f"
+                    )
+                }
+            )
+            enviar_avista = st.form_submit_button(
+                "💾 Salvar à vista",
+                type="primary"
+            )
+
+        if enviar_avista:
+            s, inv = aplicar_edicoes(tab_avista, editado_avista, "Valor")
+            finalizar_salvamento(s, inv)
+
+    st.divider()
+
+    # ---------------- tabela de parcelas ----------------
+    linhas_parcelas = []
+
+    for chave, g in parcelado.groupby("compra_chave"):
+        if not chave:
+            continue
+
+        historico = df[df["compra_chave"] == chave]
+        datas = historico["data"].dropna()
+        g = g.sort_values("parcela_n")
+        ultima = g.iloc[-1]
+        total_parcelas = int(ultima["parcela_t"])
+        valor_parcela = float(g["valor"].sum())
+        descricao_base = (
+            str(ultima["descricao"])
+            .replace("(parcela " + str(ultima["parcela"]) + ")", "")
+            .strip(" -")
+        )
+
+        linhas_parcelas.append({
+            "chave": chave,
+            "Reembolsável": bool(g["reembolsavel"].any()),
+            "Descrição": descricao_base,
+            "Banco": ultima["banco"],
+            "Parcela no mês": ", ".join(g["parcela"]),
+            "Valor da parcela": valor_parcela,
+            "Total da compra": -abs(float(ultima["valor"])) * total_parcelas,
+            "1ª parcela": (
+                min(datas).strftime("%m/%Y") if len(datas) else ""
+            ),
+            "Última parcela": (
+                max(datas).strftime("%m/%Y") if len(datas) else ""
+            ),
+            "Categoria": g.iloc[0]["categoria"],
+            "Subcategoria": g.iloc[0]["subcategoria"],
+            "Pessoa": g.iloc[0]["pessoa"],
+            "Restaurar": False
+        })
+
+    st.subheader(f"Parcelas · {len(linhas_parcelas)} compras")
+
+    if not linhas_parcelas:
+        st.info("Nenhuma parcela neste mês com esses filtros.")
+    else:
+        tab_parcelas = (
+            pd.DataFrame(linhas_parcelas)
+            .assign(_abs=lambda d: d["Valor da parcela"].abs())
+            .sort_values("_abs", ascending=False)
+            .drop(columns="_abs")
+            .set_index("chave")
+        )
+
+        st.caption(
+            f"Total de parcelas no mês: "
+            f"{moeda(tab_parcelas['Valor da parcela'].sum())}"
+        )
+
+        with st.form("form_parcelas"):
+            editado_parcelas = st.data_editor(
+                tab_parcelas,
+                key=(
+                    f"parcelas_{versao}_"
+                    f"{abs(hash(tuple(tab_parcelas.index)))}"
+                ),
+                hide_index=True,
+                use_container_width=True,
+                height=min(600, 35 * (len(tab_parcelas) + 1) + 3),
+                disabled=[
+                    "Descrição",
+                    "Banco",
+                    "Parcela no mês",
+                    "Valor da parcela",
+                    "Total da compra",
+                    "1ª parcela",
+                    "Última parcela"
+                ],
+                column_config={
+                    **config_comum,
+                    "Valor da parcela": st.column_config.NumberColumn(
+                        "Valor da parcela",
+                        format="R$ %.2f"
+                    ),
+                    "Total da compra": st.column_config.NumberColumn(
+                        "Total da compra",
+                        format="R$ %.2f"
+                    )
+                }
+            )
+            enviar_parcelas = st.form_submit_button(
+                "💾 Salvar parcelas",
+                type="primary"
+            )
+
+        if enviar_parcelas:
+            s, inv = aplicar_edicoes(
+                tab_parcelas,
+                editado_parcelas,
+                "Total da compra"
+            )
+            finalizar_salvamento(s, inv)
+
+    st.divider()
     st.subheader("Análise por pessoa")
 
     pessoas = (
-        dados[(dados["valor"] < 0) & ~dados["ignorar"]]
+        base[(base["valor"] < 0) & ~base["ignorar"]]
         .groupby("pessoa")["valor"]
         .sum()
         .abs()
@@ -850,397 +1175,264 @@ elif pagina == "💳 Gastos":
         )
 
 
-elif pagina == "🏷️ Ajuste":
-
-    st.title("🏷️ Ajuste de transações")
-    st.caption(
-        "Edite a tabela como quiser e clique em Salvar. Só as linhas "
-        "alteradas são gravadas. Marque 'Restaurar' para voltar à "
-        "categoria que veio da Pluggy."
-    )
-
-    mensagem = st.session_state.pop("ajuste_msg", None)
-
-    if mensagem:
-        st.success(mensagem)
-
-    base, _, _ = filtros_topo(df_mes, "ajuste")
-
-    f1, f2, f3 = st.columns(3)
-    busca = f1.text_input("Buscar na descrição")
-    filtro_cat = f2.selectbox("Categoria atual", ["Todas"] + cats)
-    so_saidas = f3.checkbox("Só saídas", value=True)
-
-    if so_saidas:
-        base = base[base["valor"] < 0]
-
-    if busca:
-        base = base[
-            base["descricao"]
-            .fillna("")
-            .str.contains(busca, case=False, regex=False)
-        ]
-
-    if filtro_cat != "Todas":
-        base = base[base["categoria"] == filtro_cat]
-
-    base = base.sort_values("data", ascending=False)
-
-    if base.empty:
-        st.info("Nenhuma transação com esses filtros.")
-    else:
-        todas_subs = sorted({s for lista in mapa.values() for s in lista})
-
-        editavel = pd.DataFrame(
-            {
-                "Data": base["data"].astype(str).values,
-                "Banco": base["banco"].values,
-                "Conta": base["tipo_conta"].values,
-                "Descrição": base["descricao"].fillna("").values,
-                "Valor": base["valor"].values,
-                "Parcela": base["parcela"].fillna("").values,
-                "Categoria": base["categoria"].values,
-                "Subcategoria": base["subcategoria"].values,
-                "Pessoa": base["pessoa"].values,
-                "Reembolsável": base["reembolsavel"].astype(bool).values,
-                "Restaurar": False
-            },
-            index=base["id"].astype(str).values
-        )
-
-        opcoes_cat = sorted(set(cats) | set(editavel["Categoria"]))
-        opcoes_sub = [SEM_SUB] + sorted(
-            (set(todas_subs) | set(editavel["Subcategoria"])) - {SEM_SUB}
-        )
-
-        colunas_editaveis = [
-            "Categoria",
-            "Subcategoria",
-            "Pessoa",
-            "Reembolsável",
-            "Restaurar"
-        ]
-
-        versao = st.session_state.get("ajuste_v", 0)
-        chave_editor = (
-            f"ajuste_{versao}_{abs(hash(tuple(editavel.index)))}"
-        )
-
-        with st.form("form_ajuste"):
-            editado_df = st.data_editor(
-                editavel,
-                key=chave_editor,
-                hide_index=True,
-                use_container_width=True,
-                height=min(700, 35 * (len(editavel) + 1) + 3),
-                disabled=[
-                    "Data", "Banco", "Conta",
-                    "Descrição", "Valor", "Parcela"
-                ],
-                column_config={
-                    "Valor": st.column_config.NumberColumn(
-                        "Valor",
-                        format="R$ %.2f"
-                    ),
-                    "Categoria": st.column_config.SelectboxColumn(
-                        "Categoria",
-                        options=opcoes_cat,
-                        required=True
-                    ),
-                    "Subcategoria": st.column_config.SelectboxColumn(
-                        "Subcategoria",
-                        options=opcoes_sub,
-                        required=True
-                    ),
-                    "Pessoa": st.column_config.TextColumn("Pessoa"),
-                    "Reembolsável": st.column_config.CheckboxColumn(
-                        "Reembolsável"
-                    ),
-                    "Restaurar": st.column_config.CheckboxColumn(
-                        "Restaurar Pluggy",
-                        help=(
-                            "Marque para apagar o ajuste e voltar à "
-                            "categoria original da Pluggy."
-                        )
-                    )
-                }
-            )
-
-            enviar = st.form_submit_button(
-                "💾 Salvar alterações",
-                type="primary"
-            )
-
-        st.caption(f"{len(editavel)} lançamentos na tabela.")
-
-        if enviar:
-            salvos = 0
-            invalidos = []
-
-            for id_, novo in editado_df.iterrows():
-                antigo = editavel.loc[id_]
-
-                if all(
-                    str(novo[c]) == str(antigo[c])
-                    for c in colunas_editaveis
-                ):
-                    continue
-
-                if novo["Restaurar"]:
-                    db.remover_classificacao(id_)
-                    db.sincronizar_reembolso(id_, False)
-                    salvos += 1
-                    continue
-
-                cat_novo = novo["Categoria"]
-                sub_novo = novo["Subcategoria"]
-
-                if (
-                    sub_novo != SEM_SUB
-                    and sub_novo not in mapa.get(cat_novo, [])
-                ):
-                    invalidos.append(
-                        f'{antigo["Descrição"]}: "{sub_novo}" não '
-                        f'pertence a "{cat_novo}"'
-                    )
-                    continue
-
-                sub_valor = None if sub_novo == SEM_SUB else sub_novo
-                pessoa_nova = (novo["Pessoa"] or "").strip() or "Sozinho"
-
-                db.salvar_classificacao(
-                    id_,
-                    cat_novo,
-                    sub_valor,
-                    pessoa_nova,
-                    bool(novo["Reembolsável"])
-                )
-
-                if novo["Reembolsável"]:
-                    existente = db.buscar_reembolso(id_)
-                    valor_r = (
-                        existente["valor"]
-                        if existente else abs(float(antigo["Valor"]))
-                    )
-                    data_r = (
-                        date.fromisoformat(existente["data"])
-                        if existente else hoje + timedelta(days=30)
-                    )
-                    db.sincronizar_reembolso(
-                        id_,
-                        True,
-                        antigo["Descrição"],
-                        valor_r,
-                        cat_novo,
-                        sub_valor,
-                        data_r
-                    )
-                elif antigo["Reembolsável"]:
-                    db.sincronizar_reembolso(id_, False)
-
-                salvos += 1
-
-            for aviso in invalidos:
-                st.warning(aviso)
-
-            if salvos:
-                st.session_state["ajuste_v"] = versao + 1
-                st.session_state["ajuste_msg"] = (
-                    f"{salvos} lançamento(s) salvo(s)."
-                )
-
-                if not invalidos:
-                    st.rerun()
-            elif not invalidos:
-                st.info("Nenhuma alteração para salvar.")
-
-
-elif pagina == "🗂️ Categorias":
-
-    st.title("🗂️ Categorias e subcategorias")
-
-    n1, n2 = st.columns(2)
-
-    with n1:
-        st.subheader("Nova categoria")
-        nome_cat = st.text_input("Nome da categoria", key="nova_cat")
-
-        if st.button("Criar categoria"):
-            if db.criar_categoria(nome_cat):
-                st.rerun()
-            else:
-                st.warning("Nome vazio ou categoria já existe.")
-
-    with n2:
-        st.subheader("Nova subcategoria")
-        pais = {
-            c["id"]: c["nome"]
-            for c in db.listar_categorias()
-            if c["pai_id"] == 0
-        }
-        pai = st.selectbox(
-            "Categoria",
-            list(pais.keys()),
-            format_func=lambda x: pais[x]
-        ) if pais else None
-        nome_sub = st.text_input("Nome da subcategoria", key="nova_sub")
-
-        if st.button("Criar subcategoria") and pai is not None:
-            if db.criar_categoria(nome_sub, pai):
-                st.rerun()
-            else:
-                st.warning("Nome vazio ou subcategoria já existe.")
-
-    st.divider()
-
-    todas = db.listar_categorias()
-
-    for raiz in [c for c in todas if c["pai_id"] == 0]:
-        filhos = [c for c in todas if c["pai_id"] == raiz["id"]]
-        origem = "Pluggy" if raiz["origem"] == "pluggy" else "Manual"
-
-        with st.expander(
-            f'{raiz["nome"]} · {origem} · {len(filhos)} sub'
-        ):
-            for filho in filhos:
-                a, b = st.columns([5, 1])
-                a.write(f'↳ {filho["nome"]}')
-                if b.button("🗑️", key=f'del_{filho["id"]}'):
-                    db.excluir_categoria(filho["id"])
-                    st.rerun()
-
-            if raiz["origem"] == "manual":
-                if st.button(
-                    "Excluir categoria (e subcategorias)",
-                    key=f'del_{raiz["id"]}'
-                ):
-                    db.excluir_categoria(raiz["id"])
-                    st.rerun()
-
-    st.divider()
-    st.subheader("🌐 Tradução das categorias da Pluggy")
-    st.caption(
-        "Prioridade: sua tradução, depois a tradução oficial da "
-        "Pluggy, depois o nome original. Deixe 'Sua tradução' vazio "
-        "para usar a oficial."
-    )
-
-    originais = sorted(df["categoria_original"].unique())
-
-    tabela_trad = pd.DataFrame([
-        {
-            "Pluggy (original)": o,
-            "Tradução oficial": trad_pluggy.get(o, ""),
-            "Sua tradução": trad_manual.get(o, "")
-        }
-        for o in originais
-    ])
-
-    editado = st.data_editor(
-        tabela_trad,
-        disabled=["Pluggy (original)", "Tradução oficial"],
-        hide_index=True,
-        use_container_width=True,
-        key="editor_traducoes"
-    )
-
-    t1, t2 = st.columns(2)
-
-    if t1.button("💾 Salvar traduções", type="primary"):
-        for _, r in editado.iterrows():
-            db.salvar_traducao(
-                r["Pluggy (original)"],
-                (r["Sua tradução"] or "").strip()
-            )
-        st.rerun()
-
-    if t2.button("🔄 Recarregar traduções da Pluggy"):
-        carregar_traducoes_pluggy.clear()
-        st.rerun()
-
-    if not trad_pluggy:
-        st.warning(
-            "Não consegui carregar as traduções oficiais da Pluggy. "
-            "Use a coluna 'Sua tradução' ou recarregue."
-        )
-
-
 elif pagina == "🗃️ Cadastros":
 
     st.title("🗃️ Cadastros")
-    st.subheader("💳 Cartões de crédito")
-    st.caption(
-        "Informe o dia em que a fatura fecha e o dia em que você paga. "
-        "Compras depois do fechamento entram na fatura seguinte, mesmo "
-        "que caiam no mesmo mês do calendário. O valor da Pluggy é "
-        "usado como sugestão."
+
+    aba_cartoes, aba_categorias, aba_traducoes, aba_metas = st.tabs(
+        [
+            "💳 Cartões",
+            "🗂️ Categorias",
+            "🌐 Traduções",
+            "🎯 Metas"
+        ]
     )
 
-    try:
-        cartoes_cad = carregar_cartoes()
-    except Exception as erro:
-        cartoes_cad = pd.DataFrame()
-        st.error("Não consegui consultar os cartões na Pluggy.")
-        st.code(str(erro))
+    # ---------------- cartões ----------------
+    with aba_cartoes:
+        st.caption(
+            "Informe o dia em que a fatura fecha e o dia em que você "
+            "paga. Compras depois do fechamento entram na fatura "
+            "seguinte, mesmo que caiam no mesmo mês do calendário. O "
+            "valor da Pluggy é usado como sugestão."
+        )
 
-    if cartoes_cad.empty:
-        st.info("Nenhum cartão de crédito encontrado na Pluggy.")
-    else:
-        cfg_atual = db.buscar_cartoes_config()
+        try:
+            cartoes_cad = carregar_cartoes()
+        except Exception as erro:
+            cartoes_cad = pd.DataFrame()
+            st.error("Não consegui consultar os cartões na Pluggy.")
+            st.code(str(erro))
 
-        with st.form("form_cartoes"):
-            valores = {}
+        if cartoes_cad.empty:
+            st.info("Nenhum cartão de crédito encontrado na Pluggy.")
+        else:
+            cfg_atual = db.buscar_cartoes_config()
 
-            for _, c in cartoes_cad.iterrows():
-                atual = cfg_atual.get(c["account_id"]) or {}
+            with st.form("form_cartoes"):
+                valores = {}
 
-                fech_pluggy = pd.to_datetime(
-                    c["fechamento"], errors="coerce"
+                for _, c in cartoes_cad.iterrows():
+                    atual = cfg_atual.get(c["account_id"]) or {}
+
+                    fech_pluggy = pd.to_datetime(
+                        c["fechamento"], errors="coerce"
+                    )
+                    venc_pluggy = pd.to_datetime(
+                        c["vencimento"], errors="coerce"
+                    )
+
+                    padrao_f = int(
+                        atual.get("dia_fechamento")
+                        or (
+                            fech_pluggy.day
+                            if pd.notna(fech_pluggy) else 1
+                        )
+                    )
+                    padrao_v = int(
+                        atual.get("dia_vencimento")
+                        or (
+                            venc_pluggy.day
+                            if pd.notna(venc_pluggy) else 5
+                        )
+                    )
+
+                    st.markdown(f'**{c["banco"]} · {c["cartao"]}**')
+
+                    a, b = st.columns(2)
+                    fech = a.number_input(
+                        "Dia do fechamento da fatura",
+                        min_value=1,
+                        max_value=31,
+                        value=padrao_f,
+                        key=f'fech_{c["account_id"]}'
+                    )
+                    venc = b.number_input(
+                        "Dia do pagamento (vencimento)",
+                        min_value=1,
+                        max_value=31,
+                        value=padrao_v,
+                        key=f'venc_{c["account_id"]}'
+                    )
+
+                    valores[c["account_id"]] = (
+                        c["banco"],
+                        c["cartao"],
+                        int(fech),
+                        int(venc)
+                    )
+
+                if st.form_submit_button(
+                    "💾 Salvar cartões",
+                    type="primary"
+                ):
+                    for acc, (banco_c, nome_c, f, v) in valores.items():
+                        db.salvar_cartao_config(acc, banco_c, nome_c, f, v)
+
+                    st.success("Cartões salvos!")
+                    st.rerun()
+
+    # ---------------- categorias ----------------
+    with aba_categorias:
+        n1, n2 = st.columns(2)
+
+        with n1:
+            st.subheader("Nova categoria")
+            nome_cat = st.text_input("Nome da categoria", key="nova_cat")
+
+            if st.button("Criar categoria"):
+                if db.criar_categoria(nome_cat):
+                    st.rerun()
+                else:
+                    st.warning("Nome vazio ou categoria já existe.")
+
+        with n2:
+            st.subheader("Nova subcategoria")
+            pais = {
+                c["id"]: c["nome"]
+                for c in db.listar_categorias()
+                if c["pai_id"] == 0
+            }
+            pai = st.selectbox(
+                "Categoria",
+                list(pais.keys()),
+                format_func=lambda x: pais[x]
+            ) if pais else None
+            nome_sub = st.text_input(
+                "Nome da subcategoria",
+                key="nova_sub"
+            )
+
+            if st.button("Criar subcategoria") and pai is not None:
+                if db.criar_categoria(nome_sub, pai):
+                    st.rerun()
+                else:
+                    st.warning(
+                        "Nome vazio ou subcategoria já existe."
+                    )
+
+        st.divider()
+
+        todas = db.listar_categorias()
+
+        for raiz in [c for c in todas if c["pai_id"] == 0]:
+            filhos = [c for c in todas if c["pai_id"] == raiz["id"]]
+            origem = "Pluggy" if raiz["origem"] == "pluggy" else "Manual"
+
+            with st.expander(
+                f'{raiz["nome"]} · {origem} · {len(filhos)} sub'
+            ):
+                for filho in filhos:
+                    a, b = st.columns([5, 1])
+                    a.write(f'↳ {filho["nome"]}')
+                    if b.button("🗑️", key=f'del_{filho["id"]}'):
+                        db.excluir_categoria(filho["id"])
+                        st.rerun()
+
+                if raiz["origem"] == "manual":
+                    if st.button(
+                        "Excluir categoria (e subcategorias)",
+                        key=f'del_{raiz["id"]}'
+                    ):
+                        db.excluir_categoria(raiz["id"])
+                        st.rerun()
+
+    # ---------------- traduções ----------------
+    with aba_traducoes:
+        st.caption(
+            "Prioridade: sua tradução, depois a tradução oficial da "
+            "Pluggy, depois o nome original. Deixe 'Sua tradução' "
+            "vazio para usar a oficial."
+        )
+
+        originais = sorted(df["categoria_original"].unique())
+
+        tabela_trad = pd.DataFrame([
+            {
+                "Pluggy (original)": o,
+                "Tradução oficial": trad_pluggy.get(o, ""),
+                "Sua tradução": trad_manual.get(o, "")
+            }
+            for o in originais
+        ])
+
+        editado = st.data_editor(
+            tabela_trad,
+            disabled=["Pluggy (original)", "Tradução oficial"],
+            hide_index=True,
+            use_container_width=True,
+            key="editor_traducoes"
+        )
+
+        t1, t2 = st.columns(2)
+
+        if t1.button("💾 Salvar traduções", type="primary"):
+            for _, r in editado.iterrows():
+                db.salvar_traducao(
+                    r["Pluggy (original)"],
+                    (r["Sua tradução"] or "").strip()
                 )
-                venc_pluggy = pd.to_datetime(
-                    c["vencimento"], errors="coerce"
-                )
+            st.rerun()
 
-                padrao_f = int(
-                    atual.get("dia_fechamento")
-                    or (fech_pluggy.day if pd.notna(fech_pluggy) else 1)
-                )
-                padrao_v = int(
-                    atual.get("dia_vencimento")
-                    or (venc_pluggy.day if pd.notna(venc_pluggy) else 5)
-                )
+        if t2.button("🔄 Recarregar traduções da Pluggy"):
+            carregar_traducoes_pluggy.clear()
+            st.rerun()
 
-                st.markdown(f'**{c["banco"]} · {c["cartao"]}**')
+        if not trad_pluggy:
+            st.warning(
+                "Não consegui carregar as traduções oficiais da "
+                "Pluggy. Use a coluna 'Sua tradução' ou recarregue."
+            )
 
-                a, b = st.columns(2)
-                fech = a.number_input(
-                    "Dia do fechamento da fatura",
-                    min_value=1,
-                    max_value=31,
-                    value=padrao_f,
-                    key=f'fech_{c["account_id"]}'
-                )
-                venc = b.number_input(
-                    "Dia do pagamento (vencimento)",
-                    min_value=1,
-                    max_value=31,
-                    value=padrao_v,
-                    key=f'venc_{c["account_id"]}'
-                )
+    # ---------------- metas ----------------
+    with aba_metas:
+        st.caption(
+            f"Gasto de {int(mes):02d}/{int(ano)} contra a meta mensal "
+            "de cada categoria."
+        )
 
-                valores[c["account_id"]] = (
-                    c["banco"],
-                    c["cartao"],
-                    int(fech),
-                    int(venc)
-                )
+        metas = db.buscar_metas()
 
-            if st.form_submit_button("💾 Salvar cartões", type="primary"):
-                for acc, (banco_c, nome_c, f, v) in valores.items():
-                    db.salvar_cartao_config(acc, banco_c, nome_c, f, v)
+        with st.form("nova_meta"):
+            categoria = st.selectbox("Categoria", cats)
 
-                st.success("Cartões salvos!")
+            valor = st.number_input(
+                "Meta mensal (R$)",
+                min_value=0.0,
+                step=50.0
+            )
+
+            if st.form_submit_button("Salvar meta"):
+                db.salvar_meta(categoria, valor)
+                st.success("Meta salva!")
                 st.rerun()
+
+        st.divider()
+
+        for categoria, limite in metas.items():
+
+            gasto = abs(
+                saidas[
+                    saidas["categoria"] == categoria
+                ]["valor"].sum()
+            )
+
+            percentual = (
+                gasto / limite
+                if limite > 0
+                else 0
+            )
+
+            st.write(f"**{categoria}**")
+
+            st.progress(
+                min(percentual, 1.0)
+            )
+
+            st.caption(
+                f"{moeda(gasto)} de {moeda(limite)} "
+                f"| Restante: {moeda(limite - gasto)}"
+            )
 
 
 elif pagina == "🧾 Provisões":
@@ -1481,54 +1673,6 @@ elif pagina == "🧾 Provisões":
             pd.DataFrame(linhas),
             hide_index=True,
             use_container_width=True
-        )
-
-
-elif pagina == "🎯 Metas":
-
-    st.title("🎯 Metas mensais")
-
-    metas = db.buscar_metas()
-
-    with st.form("nova_meta"):
-        categoria = st.selectbox("Categoria", cats)
-
-        valor = st.number_input(
-            "Meta mensal (R$)",
-            min_value=0.0,
-            step=50.0
-        )
-
-        if st.form_submit_button("Salvar meta"):
-            db.salvar_meta(categoria, valor)
-            st.success("Meta salva!")
-            st.rerun()
-
-    st.divider()
-
-    for categoria, limite in metas.items():
-
-        gasto = abs(
-            saidas[
-                saidas["categoria"] == categoria
-            ]["valor"].sum()
-        )
-
-        percentual = (
-            gasto / limite
-            if limite > 0
-            else 0
-        )
-
-        st.write(f"**{categoria}**")
-
-        st.progress(
-            min(percentual, 1.0)
-        )
-
-        st.caption(
-            f"{moeda(gasto)} de {moeda(limite)} "
-            f"| Restante: {moeda(limite - gasto)}"
         )
 
 

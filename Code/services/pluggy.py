@@ -195,6 +195,35 @@ def carregar_cartoes():
     return df
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def carregar_saldos():
+    api_key = autenticar()
+    registros = []
+
+    for banco, item_id in itens().items():
+        if not item_id:
+            continue
+
+        for conta in consultar_contas(api_key, item_id):
+            if conta.get("type") != "BANK":
+                continue
+
+            registros.append({
+                "banco": banco,
+                "account_id": conta.get("id"),
+                "conta": conta.get("name"),
+                "subtipo": conta.get("subtype"),
+                "saldo": conta.get("balance")
+            })
+
+    df = pd.DataFrame(registros)
+
+    if not df.empty:
+        df["saldo"] = pd.to_numeric(df["saldo"], errors="coerce")
+
+    return df
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def carregar_traducoes_pluggy():
     api_key = autenticar()
