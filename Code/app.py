@@ -12,6 +12,7 @@ from services.pluggy import (
 from services import database as db
 from services.provisoes import ocorrencias_mes, proximas
 from services.dre import montar_dre, detalhar
+from services.parcelas import marcar_parcelas, projetar
 from services.investimentos import (
     nome_tipo,
     nome_subtipo,
@@ -53,6 +54,7 @@ pagina = st.sidebar.radio(
         "💳 Gastos",
         "🏷️ Ajuste",
         "🗂️ Categorias",
+        "🗃️ Cadastros",
         "🧾 Provisões",
         "🎯 Metas",
         "📈 Investimentos",
@@ -66,6 +68,15 @@ if st.sidebar.button("🔄 Atualizar dados"):
     carregar_investimentos.clear()
     carregar_traducoes_pluggy.clear()
     st.rerun()
+
+incluir_parcelas = st.sidebar.checkbox(
+    "Projetar parcelas futuras",
+    value=True,
+    help=(
+        "Quando a Pluggy só traz parte das parcelas, as que faltam "
+        "são projetadas nos meses seguintes, com o mesmo valor."
+    )
+)
 
 try:
     with st.spinner("Consultando Pluggy..."):
@@ -91,6 +102,17 @@ for coluna in (
         df[coluna] = None
 
 df["tipo_conta"] = df["tipo_conta"].fillna("Corrente")
+
+# ---------- parcelas ----------
+# Identifica as parcelas e, se ativado, projeta as que a Pluggy ainda
+# não trouxe (parcela 3/6 existe, então projeta 4/6, 5/6 e 6/6).
+df = marcar_parcelas(df)
+
+if incluir_parcelas:
+    projetadas = projetar(df)
+
+    if not projetadas.empty:
+        df = pd.concat([df, projetadas], ignore_index=True)
 
 # ---------- tradução padronizada das categorias da Pluggy ----------
 # Prioridade: sua tradução > tradução oficial da Pluggy > nome original.
@@ -161,26 +183,39 @@ db.garantir_categorias(nomes_manuais, "manual")
 db.limpar_categorias_pluggy(nomes_pluggy | nomes_manuais)
 
 
-def categoria_final(transacao_id, categoria_pluggy):
-    c = classificacoes.get(transacao_id)
-    if c and c["categoria"] and c["categoria"] != "Pendente":
+def classificacao_de(transacao_id, origem_id):
+    # Parcela projetada herda a classificação da parcela real de origem.
+    return (
+        classificacoes.get(transacao_id)
+        or classificacoes.get(origem_id)
+        or {}
+    )
+
+
+def categoria_final(transacao_id, origem_id, categoria_pluggy):
+    c = classificacao_de(transacao_id, origem_id)
+    if c.get("categoria") and c["categoria"] != "Pendente":
         return traduzir(c["categoria"])
     return categoria_pluggy
 
 
 df["categoria"] = [
-    categoria_final(i, p)
-    for i, p in zip(df["id"], df["categoria_pluggy"])
+    categoria_final(i, o, p)
+    for i, o, p in zip(
+        df["id"], df["origem_id"], df["categoria_pluggy"]
+    )
 ]
 df["categoria"] = df["categoria"].fillna(SEM_CAT)
 
-df["subcategoria"] = df["id"].map(
-    lambda x: (classificacoes.get(x) or {}).get("subcategoria") or SEM_SUB
-)
+df["subcategoria"] = [
+    classificacao_de(i, o).get("subcategoria") or SEM_SUB
+    for i, o in zip(df["id"], df["origem_id"])
+]
 
-df["pessoa"] = df["id"].map(
-    lambda x: (classificacoes.get(x) or {}).get("pessoa") or "Sozinho"
-)
+df["pessoa"] = [
+    classificacao_de(i, o).get("pessoa") or "Sozinho"
+    for i, o in zip(df["id"], df["origem_id"])
+]
 
 df["reembolsavel"] = df["id"].map(
     lambda x: (classificacoes.get(x) or {}).get("reembolsavel", False)
@@ -208,17 +243,42 @@ modo_cartao = st.sidebar.radio(
     ["Ciclo da fatura", "Mês da compra"],
     help=(
         "Ciclo da fatura: compras depois do dia de fechamento "
-        "entram no mês seguinte, como na fatura do banco."
+        "entram na fatura seguinte, como no banco."
+    )
+)
+
+mes_fatura = st.sidebar.radio(
+    "Fatura conta no mês do",
+    ["Fechamento", "Pagamento"],
+    help=(
+        "Fechamento: a fatura entra no mês em que fecha. "
+        "Pagamento: entra no mês em que você paga (precisa do dia de "
+        "pagamento em Cadastros)."
     )
 )
 
 # Mês de referência de cada lançamento. No cartão, usa o dia de
-# fechamento informado pela Pluggy para montar o ciclo da fatura.
-data_dt = pd.to_datetime(df["data"], errors="coerce")
-dia_fechamento = pd.to_datetime(
-    df["fechamento"],
+# fechamento cadastrado (ou o que a Pluggy informa) para montar o
+# ciclo da fatura.
+cartoes_cfg = db.buscar_cartoes_config()
+
+fech_cadastrado = pd.to_numeric(
+    df["account_id"].map(
+        lambda a: (cartoes_cfg.get(a) or {}).get("dia_fechamento")
+    ),
     errors="coerce"
-).dt.day
+)
+venc_cadastrado = pd.to_numeric(
+    df["account_id"].map(
+        lambda a: (cartoes_cfg.get(a) or {}).get("dia_vencimento")
+    ),
+    errors="coerce"
+)
+
+data_dt = pd.to_datetime(df["data"], errors="coerce")
+dia_fechamento = fech_cadastrado.fillna(
+    pd.to_datetime(df["fechamento"], errors="coerce").dt.day
+)
 
 usa_ciclo = (
     (df["tipo_conta"] == "Crédito")
@@ -229,6 +289,14 @@ proximo_mes = usa_ciclo & (data_dt.dt.day > dia_fechamento)
 
 periodo = data_dt.dt.to_period("M")
 periodo = periodo.where(~proximo_mes, periodo + 1)
+
+if mes_fatura == "Pagamento":
+    paga_no_mes_seguinte = (
+        usa_ciclo
+        & venc_cadastrado.notna()
+        & (venc_cadastrado <= dia_fechamento)
+    )
+    periodo = periodo.where(~paga_no_mes_seguinte, periodo + 1)
 
 df["ref_ano"] = periodo.dt.year
 df["ref_mes"] = periodo.dt.month
@@ -285,17 +353,16 @@ if pagina == "📊 DRE":
     st.caption(
         f"{int(mes):02d}/{int(ano)} · entradas, menos cartões e "
         f"despesas da conta, até o saldo · cartão: {modo_cartao.lower()}"
+        f" · fatura no mês do {mes_fatura.lower()}"
     )
 
     base, banco_f, conta_f = filtros_topo(df_mes, "dre")
 
-    o1, o2 = st.columns([3, 1])
-    extras = o1.multiselect(
+    extras = st.multiselect(
         "Ignorar categorias no DRE (além de fatura e transferência "
         "da mesma titularidade)",
         cats
     )
-    mostrar_sub = o2.checkbox("Mostrar subcategorias")
 
     base = base.copy()
     base["ignorar"] = base["ignorar"] | base["categoria"].isin(extras)
@@ -313,7 +380,7 @@ if pagina == "📊 DRE":
         base,
         prov_ent,
         prov_sai,
-        mostrar_sub,
+        True,
         SEM_SUB
     )
 
@@ -322,45 +389,105 @@ if pagina == "📊 DRE":
     m2.metric("Saldo do mês", moeda(saldo))
     m3.metric("Saldo projetado", moeda(saldo_proj))
 
-    exibir = tabela.copy()
-    exibir["% das entradas"] = exibir["Valor"].map(
-        lambda v: (
-            f"{v / total_entradas * 100:.1f}%"
+    # ---------- grupos expansíveis (+/-) ----------
+    blocos_com_filhos = set(
+        tabela.loc[tabela["Tipo"] == "linha", "Bloco"]
+    )
+    todos_blocos = set(
+        tabela.loc[tabela["Tipo"] == "titulo", "Bloco"]
+    )
+    categorias_com_filhos = {
+        f'{r["Bloco"]}|{r["Categoria"]}'
+        for _, r in tabela[tabela["Tipo"] == "sub"].iterrows()
+    }
+
+    if "dre_exp" not in st.session_state:
+        st.session_state["dre_exp"] = set(todos_blocos)
+
+    expandidos = st.session_state["dre_exp"]
+
+    def alternar(chave):
+        estado = st.session_state["dre_exp"]
+        if chave in estado:
+            estado.discard(chave)
+        else:
+            estado.add(chave)
+
+    def abrir_detalhe(posicao):
+        st.session_state["dre_detalhe"] = posicao
+
+    b1, b2, _ = st.columns([1.2, 1.2, 6])
+
+    if b1.button("➕ Expandir tudo"):
+        st.session_state["dre_exp"] = (
+            set(todos_blocos) | set(categorias_com_filhos)
+        )
+        st.rerun()
+
+    if b2.button("➖ Recolher tudo"):
+        st.session_state["dre_exp"] = set()
+        st.rerun()
+
+    larguras = [0.6, 5, 2, 1.3, 0.7]
+
+    cab = st.columns(larguras)
+    cab[1].markdown("**Linha**")
+    cab[2].markdown("**Valor**")
+    cab[3].markdown("**% entradas**")
+
+    for i, r in tabela.iterrows():
+        tipo = r["Tipo"]
+        bloco = r["Bloco"]
+        chave_cat = f'{bloco}|{r["Categoria"]}'
+
+        if tipo in ("linha", "sub") and bloco not in expandidos:
+            continue
+
+        if tipo == "sub" and chave_cat not in expandidos:
+            continue
+
+        chave_toggle = None
+
+        if tipo == "titulo" and bloco in blocos_com_filhos:
+            chave_toggle = bloco
+        elif tipo == "linha" and chave_cat in categorias_com_filhos:
+            chave_toggle = chave_cat
+
+        c = st.columns(larguras)
+
+        if chave_toggle:
+            c[0].button(
+                "➖" if chave_toggle in expandidos else "➕",
+                key=f"tg_{i}",
+                on_click=alternar,
+                args=(chave_toggle,)
+            )
+
+        nome = r["Linha"].strip().replace("$", "\\$")
+        valor_txt = moeda(r["Valor"]).replace("$", "\\$")
+        pct = (
+            f"{r['Valor'] / total_entradas * 100:.1f}%"
             if total_entradas > 0 else "—"
         )
-    )
-    exibir["Valor"] = exibir["Valor"].map(moeda)
-    exibir = exibir[["Linha", "Valor", "% das entradas"]]
 
-    altura = min(900, 35 * (len(exibir) + 1) + 3)
+        if tipo in ("titulo", "saldo"):
+            c[1].markdown(f"**{nome}**")
+            c[2].markdown(f"**{valor_txt}**")
+        else:
+            recuo = "&nbsp;" * (6 if tipo == "linha" else 14)
+            c[1].markdown(f"{recuo}{nome}", unsafe_allow_html=True)
+            c[2].markdown(valor_txt)
 
-    try:
-        evento = st.dataframe(
-            exibir,
-            hide_index=True,
-            use_container_width=True,
-            height=altura,
-            on_select="rerun",
-            selection_mode="single-row",
-            key="dre_tabela"
-        )
-        selecionadas = list(evento.selection.rows)
-    except TypeError:
-        st.dataframe(
-            exibir,
-            hide_index=True,
-            use_container_width=True,
-            height=altura
-        )
-        selecionadas = []
-        st.warning(
-            "Atualize o Streamlit (pip install -U streamlit) para "
-            "clicar nas linhas do DRE."
-        )
+        c[3].markdown(pct)
 
-    st.caption(
-        "Clique em uma linha para ver os lançamentos que a compõem."
-    )
+        if tipo != "saldo":
+            c[4].button(
+                "🔍",
+                key=f"dt_{i}",
+                on_click=abrir_detalhe,
+                args=(i,),
+                help="Ver os lançamentos desta linha"
+            )
 
     if banco_f != "Todos" or conta_f != "Todas":
         st.caption(
@@ -368,8 +495,10 @@ if pagina == "📊 DRE":
             "porque não têm banco associado."
         )
 
-    if selecionadas and selecionadas[0] < len(tabela):
-        linha_sel = tabela.iloc[selecionadas[0]]
+    posicao_sel = st.session_state.get("dre_detalhe")
+
+    if posicao_sel is not None and posicao_sel < len(tabela):
+        linha_sel = tabela.iloc[posicao_sel]
         bloco_sel = linha_sel["Bloco"]
         cat_sel = linha_sel["Categoria"]
         sub_sel = linha_sel["Subcategoria"]
@@ -379,14 +508,15 @@ if pagina == "📊 DRE":
         sub_sel = None if pd.isna(sub_sel) else sub_sel
 
         st.divider()
-        st.subheader(f'Detalhe · {linha_sel["Linha"].strip()}')
 
-        if bloco_sel is None:
-            st.info(
-                "Selecione uma linha de entrada, cartão ou despesa "
-                "para ver os lançamentos."
-            )
-        elif bloco_sel in ("PROV_ENTRADA", "PROV_SAIDA"):
+        t1, t2 = st.columns([6, 1])
+        t1.subheader(f'Detalhe · {linha_sel["Linha"].strip()}')
+
+        if t2.button("Fechar"):
+            st.session_state["dre_detalhe"] = None
+            st.rerun()
+
+        if bloco_sel in ("PROV_ENTRADA", "PROV_SAIDA"):
             tipo_p = "Entrada" if bloco_sel == "PROV_ENTRADA" else "Saída"
             itens_p = [
                 o for o in a_realizar
@@ -423,6 +553,8 @@ if pagina == "📊 DRE":
                         "tipo_conta",
                         "descricao",
                         "valor",
+                        "parcela",
+                        "projetada",
                         "categoria",
                         "subcategoria",
                         "ref_periodo",
@@ -436,6 +568,8 @@ if pagina == "📊 DRE":
                     "tipo_conta": "Conta",
                     "descricao": "Descrição",
                     "valor": "Valor",
+                    "parcela": "Parcela",
+                    "projetada": "Projetada",
                     "categoria": "Categoria",
                     "subcategoria": "Subcategoria",
                     "ref_periodo": "Mês de referência",
@@ -470,10 +604,12 @@ if pagina == "📊 DRE":
                 "da Pluggy."
             )
         else:
+            reais = cartao_total[~cartao_total["projetada"]]
             st.caption(
-                f"{len(cartao_total)} lançamentos de cartão carregados, "
-                f"de {cartao_total['data'].min()} até "
-                f"{cartao_total['data'].max()}."
+                f"{len(reais)} lançamentos de cartão carregados, "
+                f"de {reais['data'].min()} até {reais['data'].max()}. "
+                f"Parcelas projetadas: "
+                f"{int(cartao_total['projetada'].sum())}."
             )
 
         cartao_mes_resumo = df_mes[df_mes["tipo_conta"] == "Crédito"]
@@ -563,6 +699,8 @@ if pagina == "📊 DRE":
                         "tipo_conta",
                         "descricao",
                         "valor",
+                        "parcela",
+                        "projetada",
                         "tipo_mov",
                         "status",
                         "operacao",
@@ -572,6 +710,8 @@ if pagina == "📊 DRE":
                     ]
                 ].rename(columns={
                     "tipo_conta": "Conta",
+                    "parcela": "Parcela",
+                    "projetada": "Projetada",
                     "tipo_mov": "Movimento (Pluggy)",
                     "ref_periodo": "Mês de referência"
                 }).sort_values("data", ascending=False),
@@ -611,6 +751,8 @@ elif pagina == "💳 Gastos":
                 "data",
                 "descricao",
                 "valor",
+                "parcela",
+                "projetada",
                 "banco",
                 "tipo_conta",
                 "categoria",
@@ -902,6 +1044,84 @@ elif pagina == "🗂️ Categorias":
             "Não consegui carregar as traduções oficiais da Pluggy. "
             "Use a coluna 'Sua tradução' ou recarregue."
         )
+
+
+elif pagina == "🗃️ Cadastros":
+
+    st.title("🗃️ Cadastros")
+    st.subheader("💳 Cartões de crédito")
+    st.caption(
+        "Informe o dia em que a fatura fecha e o dia em que você paga. "
+        "Compras depois do fechamento entram na fatura seguinte, mesmo "
+        "que caiam no mesmo mês do calendário. O valor da Pluggy é "
+        "usado como sugestão."
+    )
+
+    try:
+        cartoes_cad = carregar_cartoes()
+    except Exception as erro:
+        cartoes_cad = pd.DataFrame()
+        st.error("Não consegui consultar os cartões na Pluggy.")
+        st.code(str(erro))
+
+    if cartoes_cad.empty:
+        st.info("Nenhum cartão de crédito encontrado na Pluggy.")
+    else:
+        cfg_atual = db.buscar_cartoes_config()
+
+        with st.form("form_cartoes"):
+            valores = {}
+
+            for _, c in cartoes_cad.iterrows():
+                atual = cfg_atual.get(c["account_id"]) or {}
+
+                fech_pluggy = pd.to_datetime(
+                    c["fechamento"], errors="coerce"
+                )
+                venc_pluggy = pd.to_datetime(
+                    c["vencimento"], errors="coerce"
+                )
+
+                padrao_f = int(
+                    atual.get("dia_fechamento")
+                    or (fech_pluggy.day if pd.notna(fech_pluggy) else 1)
+                )
+                padrao_v = int(
+                    atual.get("dia_vencimento")
+                    or (venc_pluggy.day if pd.notna(venc_pluggy) else 5)
+                )
+
+                st.markdown(f'**{c["banco"]} · {c["cartao"]}**')
+
+                a, b = st.columns(2)
+                fech = a.number_input(
+                    "Dia do fechamento da fatura",
+                    min_value=1,
+                    max_value=31,
+                    value=padrao_f,
+                    key=f'fech_{c["account_id"]}'
+                )
+                venc = b.number_input(
+                    "Dia do pagamento (vencimento)",
+                    min_value=1,
+                    max_value=31,
+                    value=padrao_v,
+                    key=f'venc_{c["account_id"]}'
+                )
+
+                valores[c["account_id"]] = (
+                    c["banco"],
+                    c["cartao"],
+                    int(fech),
+                    int(venc)
+                )
+
+            if st.form_submit_button("💾 Salvar cartões", type="primary"):
+                for acc, (banco_c, nome_c, f, v) in valores.items():
+                    db.salvar_cartao_config(acc, banco_c, nome_c, f, v)
+
+                st.success("Cartões salvos!")
+                st.rerun()
 
 
 elif pagina == "🧾 Provisões":

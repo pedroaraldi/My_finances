@@ -110,6 +110,8 @@ def carregar_transacoes():
             )
 
             for t in transacoes:
+                meta = t.get("creditCardMetadata") or {}
+
                 registros.append({
                     "id": t.get("id"),
                     "data": t.get("date"),
@@ -119,9 +121,9 @@ def carregar_transacoes():
                     "operacao": t.get("operationType"),
                     "tipo_mov": t.get("type"),
                     "status": t.get("status"),
-                    "bill_id": (
-                        (t.get("creditCardMetadata") or {}).get("billId")
-                    ),
+                    "bill_id": meta.get("billId"),
+                    "parcela_num": meta.get("installmentNumber"),
+                    "parcela_total": meta.get("totalInstallments"),
                     "fechamento": fechamento,
                     "banco": banco,
                     "conta": conta.get("type"),

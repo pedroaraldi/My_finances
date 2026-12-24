@@ -38,6 +38,14 @@ def inicializar():
             traducao TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS cartoes_config (
+            account_id TEXT PRIMARY KEY,
+            banco TEXT,
+            cartao TEXT,
+            dia_fechamento INTEGER,
+            dia_vencimento INTEGER
+        );
+
         CREATE TABLE IF NOT EXISTS provisoes (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             descricao TEXT NOT NULL,
@@ -115,6 +123,51 @@ def buscar_classificacoes():
             }
             for row in cursor.fetchall()
         }
+
+
+# ---------- cartões de crédito ----------
+
+def buscar_cartoes_config():
+    with conectar() as conn:
+        return {
+            r["account_id"]: {
+                "banco": r["banco"],
+                "cartao": r["cartao"],
+                "dia_fechamento": r["dia_fechamento"],
+                "dia_vencimento": r["dia_vencimento"]
+            }
+            for r in conn.execute(
+                "SELECT account_id, banco, cartao, "
+                "dia_fechamento, dia_vencimento FROM cartoes_config"
+            ).fetchall()
+        }
+
+
+def salvar_cartao_config(
+    account_id,
+    banco,
+    cartao,
+    dia_fechamento,
+    dia_vencimento
+):
+    with conectar() as conn:
+        conn.execute("""
+            INSERT INTO cartoes_config
+            (account_id, banco, cartao, dia_fechamento, dia_vencimento)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(account_id)
+            DO UPDATE SET
+                banco = excluded.banco,
+                cartao = excluded.cartao,
+                dia_fechamento = excluded.dia_fechamento,
+                dia_vencimento = excluded.dia_vencimento
+        """, (
+            account_id,
+            banco,
+            cartao,
+            int(dia_fechamento),
+            int(dia_vencimento)
+        ))
 
 
 # ---------- metas ----------
