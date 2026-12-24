@@ -854,9 +854,15 @@ elif pagina == "🏷️ Ajuste":
 
     st.title("🏷️ Ajuste de transações")
     st.caption(
-        "Troque a categoria que veio da Pluggy, defina a "
-        "subcategoria e marque o que é reembolsável."
+        "Edite a tabela como quiser e clique em Salvar. Só as linhas "
+        "alteradas são gravadas. Marque 'Restaurar' para voltar à "
+        "categoria que veio da Pluggy."
     )
+
+    mensagem = st.session_state.pop("ajuste_msg", None)
+
+    if mensagem:
+        st.success(mensagem)
 
     base, _, _ = filtros_topo(df_mes, "ajuste")
 
@@ -883,120 +889,170 @@ elif pagina == "🏷️ Ajuste":
     if base.empty:
         st.info("Nenhuma transação com esses filtros.")
     else:
-        opcoes = {
-            str(r["id"]): (
-                f'{r["data"]} | {r["banco"]} {r["tipo_conta"]} | '
-                f'{r["descricao"]} | {moeda(abs(r["valor"]))} | '
-                f'{r["categoria"]}'
-            )
-            for _, r in base.iterrows()
-        }
+        todas_subs = sorted({s for lista in mapa.values() for s in lista})
 
-        escolhido = st.selectbox(
-            "Transação",
-            list(opcoes.keys()),
-            format_func=lambda x: opcoes[x]
+        editavel = pd.DataFrame(
+            {
+                "Data": base["data"].astype(str).values,
+                "Banco": base["banco"].values,
+                "Conta": base["tipo_conta"].values,
+                "Descrição": base["descricao"].fillna("").values,
+                "Valor": base["valor"].values,
+                "Parcela": base["parcela"].fillna("").values,
+                "Categoria": base["categoria"].values,
+                "Subcategoria": base["subcategoria"].values,
+                "Pessoa": base["pessoa"].values,
+                "Reembolsável": base["reembolsavel"].astype(bool).values,
+                "Restaurar": False
+            },
+            index=base["id"].astype(str).values
         )
 
-        linha = base[base["id"].astype(str) == escolhido].iloc[0]
+        opcoes_cat = sorted(set(cats) | set(editavel["Categoria"]))
+        opcoes_sub = [SEM_SUB] + sorted(
+            (set(todas_subs) | set(editavel["Subcategoria"])) - {SEM_SUB}
+        )
 
-        k1, k2 = st.columns(2)
-
-        cat = k1.selectbox(
+        colunas_editaveis = [
             "Categoria",
-            cats,
-            index=indice(cats, linha["categoria"]),
-            key=f"cat_{escolhido}"
-        )
-
-        subs = [SEM_SUB] + mapa.get(cat, [])
-
-        sub = k2.selectbox(
             "Subcategoria",
-            subs,
-            index=indice(subs, linha["subcategoria"]),
-            key=f"sub_{escolhido}_{cat}"
+            "Pessoa",
+            "Reembolsável",
+            "Restaurar"
+        ]
+
+        versao = st.session_state.get("ajuste_v", 0)
+        chave_editor = (
+            f"ajuste_{versao}_{abs(hash(tuple(editavel.index)))}"
         )
 
-        pessoa = st.text_input(
-            "Com quem?",
-            value=linha["pessoa"],
-            key=f"pes_{escolhido}"
-        )
-
-        eh_saida = linha["valor"] < 0
-        reemb = False
-        valor_reemb = 0.0
-        data_reemb = hoje
-
-        if eh_saida:
-            reemb = st.checkbox(
-                "Reembolsável",
-                value=bool(linha["reembolsavel"]),
-                key=f"re_{escolhido}"
+        with st.form("form_ajuste"):
+            editado_df = st.data_editor(
+                editavel,
+                key=chave_editor,
+                hide_index=True,
+                use_container_width=True,
+                height=min(700, 35 * (len(editavel) + 1) + 3),
+                disabled=[
+                    "Data", "Banco", "Conta",
+                    "Descrição", "Valor", "Parcela"
+                ],
+                column_config={
+                    "Valor": st.column_config.NumberColumn(
+                        "Valor",
+                        format="R$ %.2f"
+                    ),
+                    "Categoria": st.column_config.SelectboxColumn(
+                        "Categoria",
+                        options=opcoes_cat,
+                        required=True
+                    ),
+                    "Subcategoria": st.column_config.SelectboxColumn(
+                        "Subcategoria",
+                        options=opcoes_sub,
+                        required=True
+                    ),
+                    "Pessoa": st.column_config.TextColumn("Pessoa"),
+                    "Reembolsável": st.column_config.CheckboxColumn(
+                        "Reembolsável"
+                    ),
+                    "Restaurar": st.column_config.CheckboxColumn(
+                        "Restaurar Pluggy",
+                        help=(
+                            "Marque para apagar o ajuste e voltar à "
+                            "categoria original da Pluggy."
+                        )
+                    )
+                }
             )
 
-        if reemb:
-            existente = db.buscar_reembolso(escolhido)
-
-            valor_padrao = (
-                existente["valor"]
-                if existente else abs(float(linha["valor"]))
-            )
-            data_padrao = (
-                date.fromisoformat(existente["data"])
-                if existente else hoje + timedelta(days=30)
+            enviar = st.form_submit_button(
+                "💾 Salvar alterações",
+                type="primary"
             )
 
-            r1, r2 = st.columns(2)
+        st.caption(f"{len(editavel)} lançamentos na tabela.")
 
-            valor_reemb = r1.number_input(
-                "Valor a receber (R$)",
-                min_value=0.0,
-                value=float(valor_padrao),
-                step=10.0,
-                key=f"vr_{escolhido}"
-            )
-            data_reemb = r2.date_input(
-                "Previsão de recebimento",
-                value=data_padrao,
-                key=f"dr_{escolhido}"
-            )
+        if enviar:
+            salvos = 0
+            invalidos = []
 
-            st.caption(
-                "Ao salvar, isso vira uma provisão de entrada "
-                "na página Provisões."
-            )
+            for id_, novo in editado_df.iterrows():
+                antigo = editavel.loc[id_]
 
-        b1, b2 = st.columns(2)
+                if all(
+                    str(novo[c]) == str(antigo[c])
+                    for c in colunas_editaveis
+                ):
+                    continue
 
-        if b1.button("💾 Salvar", type="primary"):
-            sub_valor = None if sub == SEM_SUB else sub
+                if novo["Restaurar"]:
+                    db.remover_classificacao(id_)
+                    db.sincronizar_reembolso(id_, False)
+                    salvos += 1
+                    continue
 
-            db.salvar_classificacao(
-                escolhido,
-                cat,
-                sub_valor,
-                pessoa or "Sozinho",
-                reemb
-            )
-            db.sincronizar_reembolso(
-                escolhido,
-                reemb,
-                linha["descricao"],
-                valor_reemb,
-                cat,
-                sub_valor,
-                data_reemb
-            )
+                cat_novo = novo["Categoria"]
+                sub_novo = novo["Subcategoria"]
 
-            st.success("Salvo!")
-            st.rerun()
+                if (
+                    sub_novo != SEM_SUB
+                    and sub_novo not in mapa.get(cat_novo, [])
+                ):
+                    invalidos.append(
+                        f'{antigo["Descrição"]}: "{sub_novo}" não '
+                        f'pertence a "{cat_novo}"'
+                    )
+                    continue
 
-        if b2.button("↩️ Voltar à categoria da Pluggy"):
-            db.remover_classificacao(escolhido)
-            db.sincronizar_reembolso(escolhido, False)
-            st.rerun()
+                sub_valor = None if sub_novo == SEM_SUB else sub_novo
+                pessoa_nova = (novo["Pessoa"] or "").strip() or "Sozinho"
+
+                db.salvar_classificacao(
+                    id_,
+                    cat_novo,
+                    sub_valor,
+                    pessoa_nova,
+                    bool(novo["Reembolsável"])
+                )
+
+                if novo["Reembolsável"]:
+                    existente = db.buscar_reembolso(id_)
+                    valor_r = (
+                        existente["valor"]
+                        if existente else abs(float(antigo["Valor"]))
+                    )
+                    data_r = (
+                        date.fromisoformat(existente["data"])
+                        if existente else hoje + timedelta(days=30)
+                    )
+                    db.sincronizar_reembolso(
+                        id_,
+                        True,
+                        antigo["Descrição"],
+                        valor_r,
+                        cat_novo,
+                        sub_valor,
+                        data_r
+                    )
+                elif antigo["Reembolsável"]:
+                    db.sincronizar_reembolso(id_, False)
+
+                salvos += 1
+
+            for aviso in invalidos:
+                st.warning(aviso)
+
+            if salvos:
+                st.session_state["ajuste_v"] = versao + 1
+                st.session_state["ajuste_msg"] = (
+                    f"{salvos} lançamento(s) salvo(s)."
+                )
+
+                if not invalidos:
+                    st.rerun()
+            elif not invalidos:
+                st.info("Nenhuma alteração para salvar.")
 
 
 elif pagina == "🗂️ Categorias":
