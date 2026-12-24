@@ -33,6 +33,11 @@ def inicializar():
             UNIQUE (nome, pai_id)
         );
 
+        CREATE TABLE IF NOT EXISTS traducoes (
+            original TEXT PRIMARY KEY,
+            traducao TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS provisoes (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             descricao TEXT NOT NULL,
@@ -151,6 +156,30 @@ def garantir_categorias(nomes, origem="manual"):
             )
 
 
+def limpar_categorias_pluggy(validos):
+    validos = set(validos)
+    with conectar() as conn:
+        raizes = conn.execute(
+            "SELECT id, nome FROM categorias "
+            "WHERE pai_id = 0 AND origem = 'pluggy'"
+        ).fetchall()
+
+        for r in raizes:
+            if r["nome"] in validos:
+                continue
+
+            tem_filhos = conn.execute(
+                "SELECT 1 FROM categorias WHERE pai_id = ? LIMIT 1",
+                (r["id"],)
+            ).fetchone()
+
+            if not tem_filhos:
+                conn.execute(
+                    "DELETE FROM categorias WHERE id = ?",
+                    (r["id"],)
+                )
+
+
 def criar_categoria(nome, pai_id=0):
     nome = (nome or "").strip()
     if not nome:
@@ -201,6 +230,35 @@ def mapa_categorias():
     return mapa
 
 
+# ---------- traduções de categorias ----------
+
+def buscar_traducoes():
+    with conectar() as conn:
+        return {
+            r["original"]: r["traducao"]
+            for r in conn.execute(
+                "SELECT original, traducao FROM traducoes"
+            ).fetchall()
+        }
+
+
+def salvar_traducao(original, traducao):
+    with conectar() as conn:
+        if not traducao:
+            conn.execute(
+                "DELETE FROM traducoes WHERE original = ?",
+                (original,)
+            )
+            return
+
+        conn.execute("""
+            INSERT INTO traducoes (original, traducao)
+            VALUES (?, ?)
+            ON CONFLICT(original)
+            DO UPDATE SET traducao = excluded.traducao
+        """, (original, traducao))
+
+
 # ---------- provisões ----------
 
 def criar_provisao(
@@ -229,6 +287,36 @@ def criar_provisao(
             dia,
             data.isoformat() if data else None,
             date.today().isoformat()
+        ))
+
+
+def atualizar_provisao(
+    provisao_id,
+    descricao,
+    tipo,
+    valor,
+    categoria,
+    subcategoria,
+    recorrencia,
+    dia=None,
+    data=None
+):
+    with conectar() as conn:
+        conn.execute("""
+            UPDATE provisoes SET
+                descricao = ?, tipo = ?, valor = ?, categoria = ?,
+                subcategoria = ?, recorrencia = ?, dia = ?, data = ?
+            WHERE id = ?
+        """, (
+            descricao,
+            tipo,
+            valor,
+            categoria,
+            subcategoria,
+            recorrencia,
+            dia,
+            data.isoformat() if data else None,
+            provisao_id
         ))
 
 

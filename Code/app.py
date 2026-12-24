@@ -3,9 +3,20 @@ import pandas as pd
 import plotly.express as px
 from datetime import date, timedelta
 
-from services.pluggy import carregar_transacoes
+from services.pluggy import (
+    carregar_transacoes,
+    carregar_traducoes_pluggy,
+    carregar_investimentos
+)
 from services import database as db
 from services.provisoes import ocorrencias_mes, proximas
+from services.dre import montar_dre
+from services.investimentos import (
+    nome_tipo,
+    nome_subtipo,
+    formatar_taxa,
+    dias_para
+)
 
 st.set_page_config(
     page_title="Minhas Finanças",
@@ -26,6 +37,10 @@ def moeda(valor):
     )
 
 
+def indice(lista, valor):
+    return lista.index(valor) if valor in lista else 0
+
+
 db.inicializar()
 
 st.sidebar.title("💰 Minhas Finanças")
@@ -33,7 +48,7 @@ st.sidebar.title("💰 Minhas Finanças")
 pagina = st.sidebar.radio(
     "Navegação",
     [
-        "🏠 Início",
+        "📊 DRE",
         "💳 Gastos",
         "🏷️ Ajuste",
         "🗂️ Categorias",
@@ -46,6 +61,8 @@ pagina = st.sidebar.radio(
 
 if st.sidebar.button("🔄 Atualizar dados"):
     carregar_transacoes.clear()
+    carregar_investimentos.clear()
+    carregar_traducoes_pluggy.clear()
     st.rerun()
 
 try:
@@ -60,28 +77,64 @@ if df.empty:
     st.warning("Nenhuma transação encontrada.")
     st.stop()
 
-if "categoria_pluggy" not in df.columns:
-    df["categoria_pluggy"] = None
+for coluna in ("categoria_pluggy", "operacao", "tipo_conta"):
+    if coluna not in df.columns:
+        df[coluna] = None
 
-df["categoria_pluggy"] = (
+df["tipo_conta"] = df["tipo_conta"].fillna("Corrente")
+
+# ---------- tradução padronizada das categorias da Pluggy ----------
+# Prioridade: sua tradução > tradução oficial da Pluggy > nome original.
+try:
+    trad_pluggy = carregar_traducoes_pluggy()
+except Exception:
+    trad_pluggy = {}
+
+trad_manual = db.buscar_traducoes()
+
+
+def traduzir(nome):
+    if not nome:
+        return nome
+    if nome in trad_manual:
+        return trad_manual[nome]
+    return trad_pluggy.get(nome, nome)
+
+
+df["categoria_original"] = (
     df["categoria_pluggy"]
     .fillna(SEM_CAT)
     .replace("", SEM_CAT)
 )
+df["categoria_pluggy"] = df["categoria_original"].map(traduzir)
+
+# Pagamento de fatura não é despesa: as compras já estão no cartão.
+df["ignorar"] = (
+    (df["categoria_original"] == "Credit card payment")
+    | (
+        (df["tipo_conta"] == "Crédito")
+        & df["operacao"].isin(["PAGAMENTO", "PAGAMENTO_FATURA"])
+    )
+)
 
 classificacoes = db.buscar_classificacoes()
 
-db.garantir_categorias(df["categoria_pluggy"].unique(), "pluggy")
-db.garantir_categorias(
-    [c["categoria"] for c in classificacoes.values()],
-    "manual"
-)
+nomes_pluggy = set(df["categoria_pluggy"].unique())
+nomes_manuais = {
+    traduzir(c["categoria"])
+    for c in classificacoes.values()
+    if c["categoria"] and c["categoria"] != "Pendente"
+}
+
+db.garantir_categorias(nomes_pluggy, "pluggy")
+db.garantir_categorias(nomes_manuais, "manual")
+db.limpar_categorias_pluggy(nomes_pluggy | nomes_manuais)
 
 
 def categoria_final(transacao_id, categoria_pluggy):
     c = classificacoes.get(transacao_id)
     if c and c["categoria"] and c["categoria"] != "Pendente":
-        return c["categoria"]
+        return traduzir(c["categoria"])
     return categoria_pluggy
 
 
@@ -103,14 +156,6 @@ df["reembolsavel"] = df["id"].map(
 )
 
 st.sidebar.divider()
-
-banco = st.sidebar.selectbox(
-    "Banco",
-    ["Todos", "Nubank", "Inter"]
-)
-
-if banco != "Todos":
-    df = df[df["banco"] == banco]
 
 hoje = date.today()
 
@@ -137,166 +182,117 @@ df_mes = df[
     )
 ].copy()
 
-saidas = df_mes[df_mes["valor"] < 0].copy()
-entradas = df_mes[df_mes["valor"] > 0].copy()
+saidas = df_mes[(df_mes["valor"] < 0) & ~df_mes["ignorar"]].copy()
 
-total_saidas = -saidas["valor"].sum()
-total_entradas = entradas["valor"].sum()
-
-# Provisões do mês selecionado que ainda não chegaram na data.
-# Quando o dia chega, a provisão sai daqui e passa a valer
-# a transação real que vem da Pluggy.
 provisoes = db.listar_provisoes()
+for p in provisoes:
+    p["categoria"] = traduzir(p["categoria"])
+
+# Provisões do mês que ainda não chegaram na data. Quando o dia
+# chega, a provisão sai daqui e vale a transação real da Pluggy.
 a_realizar = [
     o for o in ocorrencias_mes(provisoes, int(ano), int(mes))
     if o["data"] > hoje
 ]
-prov_entradas = sum(
-    o["valor"] for o in a_realizar if o["tipo"] == "Entrada"
-)
-prov_saidas = sum(
-    o["valor"] for o in a_realizar if o["tipo"] == "Saída"
-)
 
 mapa = db.mapa_categorias()
 cats = sorted(mapa.keys())
+bancos_disponiveis = sorted(df["banco"].dropna().unique())
 
 
-def indice(lista, valor):
-    return lista.index(valor) if valor in lista else 0
+def filtros_topo(base, chave):
+    f1, f2 = st.columns(2)
 
-
-if pagina == "🏠 Início":
-
-    st.title("🏠 Visão do mês")
-    st.caption(f"{int(mes):02d}/{int(ano)} · análise por categoria")
-
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Entradas", moeda(total_entradas))
-    c2.metric("Saídas", moeda(total_saidas))
-    c3.metric(
-        "Diferença",
-        moeda(total_entradas - total_saidas)
+    banco = f1.selectbox(
+        "Banco",
+        ["Todos"] + bancos_disponiveis,
+        key=f"banco_{chave}"
+    )
+    conta = f2.selectbox(
+        "Conta",
+        ["Todas", "Corrente", "Crédito"],
+        key=f"conta_{chave}"
     )
 
-    c4, c5, c6, c7 = st.columns(4)
-    c4.metric("A receber (provisionado)", moeda(prov_entradas))
-    c5.metric("A pagar (provisionado)", moeda(prov_saidas))
-    c6.metric(
-        "Saldo projetado do mês",
-        moeda(
-            total_entradas - total_saidas
-            + prov_entradas - prov_saidas
-        )
-    )
-    c7.metric(
-        "Sem categoria",
-        len(saidas[saidas["categoria"] == SEM_CAT])
-    )
+    if banco != "Todos":
+        base = base[base["banco"] == banco]
 
-    st.divider()
+    if conta != "Todas":
+        base = base[base["tipo_conta"] == conta]
 
-    real = (
-        saidas.assign(v=saidas["valor"].abs())
-        .groupby("categoria")["v"]
-        .sum()
+    return base, banco, conta
+
+
+if pagina == "📊 DRE":
+
+    st.title("📊 DRE do mês")
+    st.caption(
+        f"{int(mes):02d}/{int(ano)} · entradas, menos cartões e "
+        "despesas da conta, até o saldo"
     )
 
-    prov_cat = {}
-    for o in a_realizar:
-        if o["tipo"] == "Saída":
-            k = o["categoria"] or SEM_CAT
-            prov_cat[k] = prov_cat.get(k, 0) + o["valor"]
+    base, banco_f, conta_f = filtros_topo(df_mes, "dre")
 
-    tabela = pd.DataFrame({
-        "Realizado": real,
-        "Provisionado": pd.Series(prov_cat, dtype=float)
-    }).fillna(0)
+    o1, o2 = st.columns([3, 1])
+    extras = o1.multiselect(
+        "Ignorar categorias no DRE (além dos pagamentos de fatura)",
+        cats
+    )
+    mostrar_sub = o2.checkbox("Mostrar subcategorias")
 
-    if tabela.empty:
-        st.info("Sem saídas neste mês.")
-    else:
-        tabela["Total previsto"] = tabela.sum(axis=1)
-        tabela = (
-            tabela.sort_values("Total previsto", ascending=False)
-            .rename_axis("Categoria")
-            .reset_index()
+    base = base.copy()
+    base["ignorar"] = base["ignorar"] | base["categoria"].isin(extras)
+
+    prov_ent = {}
+    prov_sai = {}
+
+    if banco_f == "Todos" and conta_f == "Todas":
+        for o in a_realizar:
+            chave = o["categoria"] or SEM_CAT
+            alvo = prov_ent if o["tipo"] == "Entrada" else prov_sai
+            alvo[chave] = alvo.get(chave, 0) + o["valor"]
+
+    tabela, total_entradas, saldo, saldo_proj = montar_dre(
+        base,
+        prov_ent,
+        prov_sai,
+        mostrar_sub,
+        SEM_SUB
+    )
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Entradas", moeda(total_entradas))
+    m2.metric("Saldo do mês", moeda(saldo))
+    m3.metric("Saldo projetado", moeda(saldo_proj))
+
+    exibir = tabela.copy()
+    exibir["% das entradas"] = exibir["Valor"].map(
+        lambda v: (
+            f"{v / total_entradas * 100:.1f}%"
+            if total_entradas > 0 else "—"
         )
-
-        st.subheader("Saídas por categoria")
-
-        st.plotly_chart(
-            px.bar(
-                tabela,
-                x="Categoria",
-                y=["Realizado", "Provisionado"],
-                barmode="stack",
-                labels={"value": "Valor (R$)", "variable": ""}
-            ),
-            use_container_width=True
-        )
-
-        total_real = tabela["Realizado"].sum()
-        tabela["% do realizado"] = (
-            tabela["Realizado"] / total_real * 100
-            if total_real > 0 else 0
-        ).round(1)
-
-        exibir = tabela.copy()
-        for col in ["Realizado", "Provisionado", "Total previsto"]:
-            exibir[col] = exibir[col].map(moeda)
-
-        st.dataframe(
-            exibir,
-            hide_index=True,
-            use_container_width=True
-        )
-
-        if not saidas.empty:
-            st.subheader("Categorias e subcategorias")
-            st.plotly_chart(
-                px.treemap(
-                    saidas.assign(v=saidas["valor"].abs()),
-                    path=["categoria", "subcategoria"],
-                    values="v"
-                ),
-                use_container_width=True
-            )
-
-    if a_realizar:
-        st.subheader("Provisões ainda por vir neste mês")
-        st.dataframe(
-            pd.DataFrame(a_realizar)[
-                ["data", "descricao", "tipo", "valor", "categoria"]
-            ],
-            hide_index=True,
-            use_container_width=True
-        )
-
-    st.subheader("Últimas movimentações")
+    )
+    exibir["Valor"] = exibir["Valor"].map(moeda)
 
     st.dataframe(
-        df_mes.sort_values(
-            "data",
-            ascending=False
-        )[
-            [
-                "data",
-                "descricao",
-                "valor",
-                "banco",
-                "categoria",
-                "subcategoria"
-            ]
-        ],
+        exibir[["Linha", "Valor", "% das entradas"]],
         hide_index=True,
-        use_container_width=True
+        use_container_width=True,
+        height=min(900, 35 * (len(exibir) + 1) + 3)
     )
+
+    if banco_f != "Todos" or conta_f != "Todas":
+        st.caption(
+            "Com filtro de banco ou conta, as provisões ficam de fora, "
+            "porque não têm banco associado."
+        )
 
 
 elif pagina == "💳 Gastos":
 
     st.title("💳 Movimentações")
+
+    dados, _, _ = filtros_topo(df_mes, "gastos")
 
     g1, g2 = st.columns(2)
 
@@ -311,8 +307,6 @@ elif pagina == "💳 Gastos":
     )
     subcategoria = g2.selectbox("Subcategoria", subs_filtro)
 
-    dados = df_mes.copy()
-
     if categoria != "Todas":
         dados = dados[dados["categoria"] == categoria]
 
@@ -326,6 +320,7 @@ elif pagina == "💳 Gastos":
                 "descricao",
                 "valor",
                 "banco",
+                "tipo_conta",
                 "categoria",
                 "subcategoria",
                 "pessoa",
@@ -339,7 +334,7 @@ elif pagina == "💳 Gastos":
     st.subheader("Análise por pessoa")
 
     pessoas = (
-        dados[dados["valor"] < 0]
+        dados[(dados["valor"] < 0) & ~dados["ignorar"]]
         .groupby("pessoa")["valor"]
         .sum()
         .abs()
@@ -365,12 +360,12 @@ elif pagina == "🏷️ Ajuste":
         "subcategoria e marque o que é reembolsável."
     )
 
+    base, _, _ = filtros_topo(df_mes, "ajuste")
+
     f1, f2, f3 = st.columns(3)
     busca = f1.text_input("Buscar na descrição")
     filtro_cat = f2.selectbox("Categoria atual", ["Todas"] + cats)
     so_saidas = f3.checkbox("Só saídas", value=True)
-
-    base = df_mes.copy()
 
     if so_saidas:
         base = base[base["valor"] < 0]
@@ -392,8 +387,9 @@ elif pagina == "🏷️ Ajuste":
     else:
         opcoes = {
             str(r["id"]): (
-                f'{r["data"]} | {r["descricao"]} | '
-                f'{moeda(abs(r["valor"]))} | {r["categoria"]}'
+                f'{r["data"]} | {r["banco"]} {r["tipo_conta"]} | '
+                f'{r["descricao"]} | {moeda(abs(r["valor"]))} | '
+                f'{r["categoria"]}'
             )
             for _, r in base.iterrows()
         }
@@ -567,6 +563,53 @@ elif pagina == "🗂️ Categorias":
                     db.excluir_categoria(raiz["id"])
                     st.rerun()
 
+    st.divider()
+    st.subheader("🌐 Tradução das categorias da Pluggy")
+    st.caption(
+        "Prioridade: sua tradução, depois a tradução oficial da "
+        "Pluggy, depois o nome original. Deixe 'Sua tradução' vazio "
+        "para usar a oficial."
+    )
+
+    originais = sorted(df["categoria_original"].unique())
+
+    tabela_trad = pd.DataFrame([
+        {
+            "Pluggy (original)": o,
+            "Tradução oficial": trad_pluggy.get(o, ""),
+            "Sua tradução": trad_manual.get(o, "")
+        }
+        for o in originais
+    ])
+
+    editado = st.data_editor(
+        tabela_trad,
+        disabled=["Pluggy (original)", "Tradução oficial"],
+        hide_index=True,
+        use_container_width=True,
+        key="editor_traducoes"
+    )
+
+    t1, t2 = st.columns(2)
+
+    if t1.button("💾 Salvar traduções", type="primary"):
+        for _, r in editado.iterrows():
+            db.salvar_traducao(
+                r["Pluggy (original)"],
+                (r["Sua tradução"] or "").strip()
+            )
+        st.rerun()
+
+    if t2.button("🔄 Recarregar traduções da Pluggy"):
+        carregar_traducoes_pluggy.clear()
+        st.rerun()
+
+    if not trad_pluggy:
+        st.warning(
+            "Não consegui carregar as traduções oficiais da Pluggy. "
+            "Use a coluna 'Sua tradução' ou recarregue."
+        )
+
 
 elif pagina == "🧾 Provisões":
 
@@ -676,20 +719,109 @@ elif pagina == "🧾 Provisões":
             use_container_width=True
         )
 
+        st.divider()
+        st.subheader("✏️ Editar ou excluir provisão")
+
         nomes = {
             p["id"]: f'{p["id"]} · {p["descricao"]}'
             for p in provisoes
         }
-        d1, d2 = st.columns([3, 1])
-        excluir = d1.selectbox(
-            "Excluir provisão",
+        alvo = st.selectbox(
+            "Provisão",
             list(nomes.keys()),
-            format_func=lambda x: nomes[x]
+            format_func=lambda x: nomes[x],
+            key="prov_alvo"
         )
-        d2.write("")
-        d2.write("")
-        if d2.button("🗑️ Excluir"):
-            db.excluir_provisao(excluir)
+        p = next(x for x in provisoes if x["id"] == alvo)
+        k = f"ed_{alvo}"
+
+        e1, e2, e3 = st.columns([3, 1, 1])
+        ed_desc = e1.text_input(
+            "Descrição",
+            value=p["descricao"],
+            key=f"{k}_desc"
+        )
+        ed_tipo = e2.radio(
+            "Tipo",
+            ["Saída", "Entrada"],
+            index=0 if p["tipo"] == "Saída" else 1,
+            key=f"{k}_tipo"
+        )
+        ed_valor = e3.number_input(
+            "Valor (R$)",
+            min_value=0.0,
+            value=float(p["valor"]),
+            step=50.0,
+            key=f"{k}_valor"
+        )
+
+        g1, g2 = st.columns(2)
+        ed_cat = g1.selectbox(
+            "Categoria",
+            cats,
+            index=indice(cats, p["categoria"]),
+            key=f"{k}_cat"
+        )
+        ed_subs = [SEM_SUB] + mapa.get(ed_cat, [])
+        ed_sub = g2.selectbox(
+            "Subcategoria",
+            ed_subs,
+            index=indice(ed_subs, p["subcategoria"]),
+            key=f"{k}_sub_{ed_cat}"
+        )
+
+        h1, h2 = st.columns(2)
+        ed_rec = h1.radio(
+            "Recorrência",
+            ["Mensal", "Única"],
+            index=0 if p["recorrencia"] == "Mensal" else 1,
+            horizontal=True,
+            key=f"{k}_rec"
+        )
+
+        ed_dia = None
+        ed_data = None
+
+        if ed_rec == "Mensal":
+            ed_dia = h2.number_input(
+                "Dia do mês",
+                min_value=1,
+                max_value=31,
+                value=int(p["dia"] or 1),
+                key=f"{k}_dia"
+            )
+        else:
+            ed_data = h2.date_input(
+                "Data",
+                value=(
+                    date.fromisoformat(p["data"])
+                    if p["data"] else hoje
+                ),
+                key=f"{k}_data"
+            )
+
+        b1, b2 = st.columns(2)
+
+        if b1.button("💾 Salvar alterações", type="primary"):
+            if not ed_desc.strip() or ed_valor <= 0:
+                st.warning("Informe descrição e valor maior que zero.")
+            else:
+                db.atualizar_provisao(
+                    alvo,
+                    ed_desc.strip(),
+                    ed_tipo,
+                    ed_valor,
+                    ed_cat,
+                    None if ed_sub == SEM_SUB else ed_sub,
+                    ed_rec,
+                    int(ed_dia) if ed_dia else None,
+                    ed_data
+                )
+                st.success("Provisão atualizada!")
+                st.rerun()
+
+        if b2.button("🗑️ Excluir provisão"):
+            db.excluir_provisao(alvo)
             st.rerun()
 
     st.divider()
@@ -772,10 +904,228 @@ elif pagina == "📈 Investimentos":
 
     st.title("📈 Investimentos")
 
-    st.info(
-        "Próxima etapa: posições de renda fixa "
-        "do Inter, cadastro de BTC e ETH, "
-        "cotações e evolução patrimonial."
+    try:
+        with st.spinner("Consultando investimentos na Pluggy..."):
+            inv, erros_inv = carregar_investimentos()
+    except Exception as erro:
+        st.error("Não foi possível consultar os investimentos.")
+        st.code(str(erro))
+        st.stop()
+
+    for e in erros_inv:
+        st.warning(e)
+
+    if inv.empty:
+        st.info(
+            "A Pluggy não retornou investimentos para os bancos "
+            "conectados."
+        )
+        st.stop()
+
+    inv = inv.copy()
+    inv["tipo_nome"] = inv["type"].map(nome_tipo)
+    inv["aplicacao"] = inv["subtype"].map(nome_subtipo)
+    inv["taxa"] = inv.apply(formatar_taxa, axis=1)
+    inv["aplicado"] = inv["amountOriginal"].fillna(inv["amount"])
+    inv["rendimento"] = inv["amountProfit"].fillna(
+        inv["balance"] - inv["aplicado"]
+    )
+    inv["dias"] = inv["dueDate"].map(dias_para)
+
+    banco_inv = st.selectbox(
+        "Banco",
+        ["Todos"] + sorted(inv["banco"].unique()),
+        key="banco_inv"
+    )
+
+    if banco_inv != "Todos":
+        inv = inv[inv["banco"] == banco_inv]
+
+    i1, i2, i3, i4 = st.columns(4)
+    i1.metric("Total investido (líquido)", moeda(inv["balance"].sum()))
+    i2.metric("Total aplicado", moeda(inv["aplicado"].sum()))
+    i3.metric("Rendimento", moeda(inv["rendimento"].sum()))
+    i4.metric("Aplicações", len(inv))
+
+    st.divider()
+    st.subheader("Por banco")
+
+    por_banco = (
+        inv.groupby("banco")
+        .agg(
+            saldo=("balance", "sum"),
+            aplicado=("aplicado", "sum"),
+            rendimento=("rendimento", "sum"),
+            aplicacoes=("id", "count")
+        )
+        .reset_index()
+    )
+
+    st.plotly_chart(
+        px.bar(
+            por_banco,
+            x="banco",
+            y="saldo",
+            labels={"banco": "Banco", "saldo": "Saldo (R$)"}
+        ),
+        use_container_width=True
+    )
+
+    exibir_banco = por_banco.copy()
+    for col in ["saldo", "aplicado", "rendimento"]:
+        exibir_banco[col] = exibir_banco[col].map(moeda)
+    exibir_banco.columns = [
+        "Banco", "Saldo", "Aplicado", "Rendimento", "Aplicações"
+    ]
+    st.dataframe(
+        exibir_banco,
+        hide_index=True,
+        use_container_width=True
+    )
+
+    st.subheader("Por aplicação")
+
+    por_aplicacao = (
+        inv.groupby(["banco", "tipo_nome", "aplicacao"])
+        .agg(
+            saldo=("balance", "sum"),
+            quantidade=("id", "count")
+        )
+        .reset_index()
+        .sort_values("saldo", ascending=False)
+    )
+
+    st.plotly_chart(
+        px.treemap(
+            por_aplicacao[por_aplicacao["saldo"] > 0],
+            path=["banco", "tipo_nome", "aplicacao"],
+            values="saldo"
+        ),
+        use_container_width=True
+    )
+
+    st.subheader("Detalhamento")
+
+    detalhe = inv[
+        [
+            "banco",
+            "name",
+            "tipo_nome",
+            "aplicacao",
+            "issuer",
+            "balance",
+            "aplicado",
+            "rendimento",
+            "taxa",
+            "issueDate",
+            "dueDate",
+            "dias",
+            "gracePeriodDate"
+        ]
+    ].sort_values("balance", ascending=False).copy()
+
+    for col in ["balance", "aplicado", "rendimento"]:
+        detalhe[col] = detalhe[col].map(
+            lambda v: moeda(v) if pd.notna(v) else "—"
+        )
+
+    detalhe.columns = [
+        "Banco",
+        "Nome",
+        "Tipo",
+        "Aplicação",
+        "Emissor",
+        "Saldo líquido",
+        "Aplicado",
+        "Rendimento",
+        "Taxa",
+        "Aplicado em",
+        "Vencimento",
+        "Dias p/ vencer",
+        "Carência até"
+    ]
+
+    st.dataframe(
+        detalhe,
+        hide_index=True,
+        use_container_width=True
+    )
+
+    st.subheader("Próximos vencimentos")
+
+    venc = inv[inv["dueDate"].notna() & (inv["dias"] >= 0)].copy()
+
+    if venc.empty:
+        st.info("Nenhuma aplicação com vencimento futuro informado.")
+    else:
+        venc = venc.sort_values("dueDate")
+        venc["mes"] = venc["dueDate"].map(
+            lambda d: d.strftime("%Y-%m")
+        )
+
+        st.plotly_chart(
+            px.bar(
+                venc.groupby("mes")["balance"].sum().reset_index(),
+                x="mes",
+                y="balance",
+                labels={"mes": "Mês do vencimento", "balance": "Saldo (R$)"}
+            ),
+            use_container_width=True
+        )
+
+        tabela_venc = venc[
+            ["dueDate", "dias", "banco", "name", "balance", "taxa"]
+        ].copy()
+        tabela_venc["balance"] = tabela_venc["balance"].map(moeda)
+        tabela_venc.columns = [
+            "Vencimento", "Dias", "Banco", "Nome", "Saldo", "Taxa"
+        ]
+        st.dataframe(
+            tabela_venc,
+            hide_index=True,
+            use_container_width=True
+        )
+
+    st.subheader("Rendimentos recebidos na conta")
+
+    rend = df[
+        (
+            (df["categoria_original"] == "Proceeds interests and dividends")
+            | (df["operacao"] == "RENDIMENTO_APLIC_FINANCEIRA")
+        )
+        & (df["valor"] > 0)
+    ].copy()
+
+    if banco_inv != "Todos":
+        rend = rend[rend["banco"] == banco_inv]
+
+    if rend.empty:
+        st.info("Nenhum crédito de juros ou dividendos encontrado.")
+    else:
+        rend["mes"] = rend["data"].map(lambda d: d.strftime("%Y-%m"))
+
+        st.plotly_chart(
+            px.bar(
+                rend.groupby("mes")["valor"].sum().reset_index(),
+                x="mes",
+                y="valor",
+                labels={"mes": "Mês", "valor": "Recebido (R$)"}
+            ),
+            use_container_width=True
+        )
+
+        st.dataframe(
+            rend.sort_values("data", ascending=False)[
+                ["data", "banco", "descricao", "valor"]
+            ],
+            hide_index=True,
+            use_container_width=True
+        )
+
+    st.caption(
+        "A Pluggy informa o vencimento e o rendimento acumulado, mas "
+        "não um calendário de pagamento de juros. Os juros que já caíram "
+        "na conta aparecem na lista acima."
     )
 
 
@@ -784,6 +1134,6 @@ elif pagina == "📅 Agenda":
     st.title("📅 Agenda financeira")
 
     st.info(
-        "Próxima etapa: vencimentos de renda fixa, "
-        "reembolsos e valores a receber."
+        "Próxima etapa: unir vencimentos de renda fixa, reembolsos "
+        "e valores a receber em uma só linha do tempo."
     )

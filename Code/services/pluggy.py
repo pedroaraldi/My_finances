@@ -8,6 +8,18 @@ load_dotenv()
 
 BASE_URL = "https://api.pluggy.ai"
 
+TIPO_CONTA = {
+    "BANK": "Corrente",
+    "CREDIT": "Crédito"
+}
+
+
+def itens():
+    return {
+        "Nubank": os.getenv("PLUGGY_ITEM_NUBANK"),
+        "Inter": os.getenv("PLUGGY_ITEM_INTER")
+    }
+
 
 def autenticar():
     response = requests.post(
@@ -34,6 +46,8 @@ def consultar_contas(api_key, item_id):
 
 
 def consultar_transacoes(api_key, account_id):
+    from urllib.parse import parse_qs, urlparse
+
     transacoes = []
     cursor = None
 
@@ -59,8 +73,6 @@ def consultar_transacoes(api_key, account_id):
         if not proxima:
             break
 
-        from urllib.parse import parse_qs, urlparse
-
         cursor = parse_qs(
             urlparse(proxima).query
         ).get("after", [None])[0]
@@ -76,12 +88,7 @@ def carregar_transacoes():
     api_key = autenticar()
     registros = []
 
-    bancos = {
-        "Nubank": os.getenv("PLUGGY_ITEM_NUBANK"),
-        "Inter": os.getenv("PLUGGY_ITEM_INTER")
-    }
-
-    for banco, item_id in bancos.items():
+    for banco, item_id in itens().items():
         if not item_id:
             continue
 
@@ -105,6 +112,7 @@ def carregar_transacoes():
                     "descricao": t.get("description"),
                     "valor": t.get("amount"),
                     "categoria_pluggy": t.get("category"),
+                    "operacao": t.get("operationType"),
                     "banco": banco,
                     "conta": conta.get("type"),
                     "account_id": account_id
@@ -124,6 +132,140 @@ def carregar_transacoes():
             errors="coerce"
         ).fillna(0)
 
+        # Na Pluggy, o cartão de crédito usa o sinal invertido:
+        # compra vem positiva e pagamento de fatura vem negativo.
+        # Aqui padronizamos: gasto sempre negativo.
+        df.loc[df["conta"] == "CREDIT", "valor"] = (
+            -df.loc[df["conta"] == "CREDIT", "valor"]
+        )
+
+        df["tipo_conta"] = (
+            df["conta"].map(TIPO_CONTA).fillna("Corrente")
+        )
+
         df = df.drop_duplicates(subset=["id"])
 
     return df
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def carregar_traducoes_pluggy():
+    api_key = autenticar()
+    traducoes = {}
+    pagina = 1
+
+    while pagina <= 20:
+        response = requests.get(
+            f"{BASE_URL}/categories",
+            headers={"X-API-KEY": api_key},
+            params={"page": pagina, "pageSize": 500},
+            timeout=30
+        )
+        response.raise_for_status()
+        dados = response.json()
+
+        for c in dados.get("results", []):
+            original = c.get("description")
+            traduzida = c.get("descriptionTranslated")
+
+            if original and traduzida:
+                traducoes[original] = traduzida
+
+        if pagina >= (dados.get("totalPages") or 1):
+            break
+
+        pagina += 1
+
+    return traducoes
+
+
+def consultar_investimentos(api_key, item_id):
+    resultados = []
+    pagina = 1
+
+    while pagina <= 20:
+        response = requests.get(
+            f"{BASE_URL}/investments",
+            headers={"X-API-KEY": api_key},
+            params={
+                "itemId": item_id,
+                "page": pagina,
+                "pageSize": 500
+            },
+            timeout=60
+        )
+        response.raise_for_status()
+        dados = response.json()
+        resultados.extend(dados.get("results", []))
+
+        if pagina >= (dados.get("totalPages") or 1):
+            break
+
+        pagina += 1
+
+    return resultados
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def carregar_investimentos():
+    api_key = autenticar()
+    registros = []
+    erros = []
+
+    for banco, item_id in itens().items():
+        if not item_id:
+            continue
+
+        try:
+            investimentos = consultar_investimentos(api_key, item_id)
+        except Exception as erro:
+            erros.append(f"{banco}: {erro}")
+            continue
+
+        for i in investimentos:
+            registros.append({
+                "id": i.get("id"),
+                "banco": banco,
+                "name": i.get("name"),
+                "type": i.get("type"),
+                "subtype": i.get("subtype"),
+                "issuer": i.get("issuer"),
+                "status": i.get("status"),
+                "balance": i.get("balance"),
+                "amount": i.get("amount"),
+                "amountOriginal": i.get("amountOriginal"),
+                "amountProfit": i.get("amountProfit"),
+                "taxes": i.get("taxes"),
+                "quantity": i.get("quantity"),
+                "rate": i.get("rate"),
+                "rateType": i.get("rateType"),
+                "fixedAnnualRate": i.get("fixedAnnualRate"),
+                "annualRate": i.get("annualRate"),
+                "lastMonthRate": i.get("lastMonthRate"),
+                "lastTwelveMonthsRate": i.get("lastTwelveMonthsRate"),
+                "issueDate": i.get("issueDate"),
+                "dueDate": i.get("dueDate"),
+                "date": i.get("date"),
+                "gracePeriodDate": i.get("gracePeriodDate")
+            })
+
+    df = pd.DataFrame(registros)
+
+    if not df.empty:
+        for coluna in [
+            "balance", "amount", "amountOriginal", "amountProfit",
+            "taxes", "quantity", "rate", "fixedAnnualRate",
+            "annualRate", "lastMonthRate", "lastTwelveMonthsRate"
+        ]:
+            df[coluna] = pd.to_numeric(df[coluna], errors="coerce")
+
+        for coluna in [
+            "issueDate", "dueDate", "date", "gracePeriodDate"
+        ]:
+            df[coluna] = pd.to_datetime(
+                df[coluna],
+                errors="coerce",
+                utc=True
+            ).dt.date
+
+    return df, erros
