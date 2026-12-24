@@ -242,18 +242,9 @@ st.sidebar.divider()
 
 hoje = date.today()
 
-mes = st.sidebar.selectbox(
-    "Mês",
-    list(range(1, 13)),
-    index=hoje.month - 1
-)
-
-ano = st.sidebar.number_input(
-    "Ano",
-    min_value=2020,
-    max_value=2100,
-    value=hoje.year
-)
+# O seletor de Mês/Ano é preenchido mais abaixo, depois de calcular os
+# períodos, mas fica aqui no topo da barra lateral.
+seletor_mes = st.sidebar.container()
 
 modo_cartao = st.sidebar.radio(
     "Cartão agrupado por",
@@ -267,10 +258,12 @@ modo_cartao = st.sidebar.radio(
 mes_fatura = st.sidebar.radio(
     "Fatura conta no mês do",
     ["Fechamento", "Pagamento"],
+    index=1,
     help=(
-        "Fechamento: a fatura entra no mês em que fecha. "
-        "Pagamento: entra no mês em que você paga (precisa do dia de "
-        "pagamento em Cadastros)."
+        "Pagamento: a fatura entra no mês em que você paga. Se a "
+        "fatura fecha em dezembro e você paga dia 05, ela aparece em "
+        "janeiro (precisa do dia de pagamento em Cadastros). "
+        "Fechamento: entra no mês em que fecha."
     )
 )
 
@@ -314,6 +307,33 @@ if mes_fatura == "Pagamento":
         & (venc_cadastrado <= dia_fechamento)
     )
     periodo = periodo.where(~paga_no_mes_seguinte, periodo + 1)
+
+# ---------- seletor único de Mês/Ano ----------
+periodo_hoje = pd.Period(hoje, freq="M")
+periodos_validos = periodo.dropna()
+
+inicio_meses = (
+    min(periodos_validos.min(), periodo_hoje)
+    if len(periodos_validos) else periodo_hoje
+)
+fim_meses = (
+    max(periodos_validos.max(), periodo_hoje + 12)
+    if len(periodos_validos) else periodo_hoje + 12
+)
+
+opcoes_meses = [
+    p.strftime("%m/%Y")
+    for p in pd.period_range(inicio_meses, fim_meses, freq="M")
+]
+
+mes_ano = seletor_mes.selectbox(
+    "Mês/Ano",
+    opcoes_meses,
+    index=opcoes_meses.index(periodo_hoje.strftime("%m/%Y")),
+    key="mes_ano"
+)
+mes = int(mes_ano[:2])
+ano = int(mes_ano[3:])
 
 df["ref_ano"] = periodo.dt.year
 df["ref_mes"] = periodo.dt.month
