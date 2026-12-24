@@ -100,6 +100,10 @@ def carregar_transacoes():
             if not account_id:
                 continue
 
+            fechamento = (
+                (conta.get("creditData") or {}).get("balanceCloseDate")
+            )
+
             transacoes = consultar_transacoes(
                 api_key,
                 account_id
@@ -113,6 +117,12 @@ def carregar_transacoes():
                     "valor": t.get("amount"),
                     "categoria_pluggy": t.get("category"),
                     "operacao": t.get("operationType"),
+                    "tipo_mov": t.get("type"),
+                    "status": t.get("status"),
+                    "bill_id": (
+                        (t.get("creditCardMetadata") or {}).get("billId")
+                    ),
+                    "fechamento": fechamento,
                     "banco": banco,
                     "conta": conta.get("type"),
                     "account_id": account_id
@@ -144,6 +154,41 @@ def carregar_transacoes():
         )
 
         df = df.drop_duplicates(subset=["id"])
+
+    return df
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def carregar_cartoes():
+    api_key = autenticar()
+    registros = []
+
+    for banco, item_id in itens().items():
+        if not item_id:
+            continue
+
+        for conta in consultar_contas(api_key, item_id):
+            if conta.get("type") != "CREDIT":
+                continue
+
+            credito = conta.get("creditData") or {}
+
+            registros.append({
+                "banco": banco,
+                "account_id": conta.get("id"),
+                "cartao": conta.get("name"),
+                "fatura_aberta": conta.get("balance"),
+                "fechamento": credito.get("balanceCloseDate"),
+                "vencimento": credito.get("balanceDueDate"),
+                "limite": credito.get("creditLimit"),
+                "disponivel": credito.get("availableCreditLimit")
+            })
+
+    df = pd.DataFrame(registros)
+
+    if not df.empty:
+        for coluna in ["fatura_aberta", "limite", "disponivel"]:
+            df[coluna] = pd.to_numeric(df[coluna], errors="coerce")
 
     return df
 

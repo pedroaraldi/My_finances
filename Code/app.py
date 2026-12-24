@@ -5,6 +5,7 @@ from datetime import date, timedelta
 
 from services.pluggy import (
     carregar_transacoes,
+    carregar_cartoes,
     carregar_traducoes_pluggy,
     carregar_investimentos
 )
@@ -61,6 +62,7 @@ pagina = st.sidebar.radio(
 
 if st.sidebar.button("🔄 Atualizar dados"):
     carregar_transacoes.clear()
+    carregar_cartoes.clear()
     carregar_investimentos.clear()
     carregar_traducoes_pluggy.clear()
     st.rerun()
@@ -77,7 +79,14 @@ if df.empty:
     st.warning("Nenhuma transação encontrada.")
     st.stop()
 
-for coluna in ("categoria_pluggy", "operacao", "tipo_conta"):
+for coluna in (
+    "categoria_pluggy",
+    "operacao",
+    "tipo_conta",
+    "tipo_mov",
+    "status",
+    "fechamento"
+):
     if coluna not in df.columns:
         df[coluna] = None
 
@@ -108,12 +117,23 @@ df["categoria_original"] = (
 )
 df["categoria_pluggy"] = df["categoria_original"].map(traduzir)
 
-# Pagamento de fatura não é despesa: as compras já estão no cartão.
+# Fora do DRE e das metas:
+# - pagamento de fatura (na conta e no cartão);
+# - transferências entre contas da mesma titularidade;
+# - créditos do cartão que não são estorno nem cashback.
+eh_credito = df["tipo_conta"] == "Crédito"
+
 df["ignorar"] = (
     (df["categoria_original"] == "Credit card payment")
+    | df["categoria_original"].str.startswith("Same person transfer")
     | (
-        (df["tipo_conta"] == "Crédito")
+        eh_credito
         & df["operacao"].isin(["PAGAMENTO", "PAGAMENTO_FATURA"])
+    )
+    | (
+        eh_credito
+        & (df["tipo_mov"] == "CREDIT")
+        & ~df["operacao"].isin(["ESTORNO", "CASHBACK"])
     )
 )
 
@@ -172,14 +192,38 @@ ano = st.sidebar.number_input(
     value=hoje.year
 )
 
-df_mes = df[
-    df["data"].apply(
-        lambda x: (
-            pd.notna(x)
-            and x.month == mes
-            and x.year == ano
-        )
+modo_cartao = st.sidebar.radio(
+    "Cartão agrupado por",
+    ["Ciclo da fatura", "Mês da compra"],
+    help=(
+        "Ciclo da fatura: compras depois do dia de fechamento "
+        "entram no mês seguinte, como na fatura do banco."
     )
+)
+
+# Mês de referência de cada lançamento. No cartão, usa o dia de
+# fechamento informado pela Pluggy para montar o ciclo da fatura.
+data_dt = pd.to_datetime(df["data"], errors="coerce")
+dia_fechamento = pd.to_datetime(
+    df["fechamento"],
+    errors="coerce"
+).dt.day
+
+usa_ciclo = (
+    (df["tipo_conta"] == "Crédito")
+    & dia_fechamento.notna()
+    & (modo_cartao == "Ciclo da fatura")
+)
+proximo_mes = usa_ciclo & (data_dt.dt.day > dia_fechamento)
+
+periodo = data_dt.dt.to_period("M")
+periodo = periodo.where(~proximo_mes, periodo + 1)
+
+df["ref_ano"] = periodo.dt.year
+df["ref_mes"] = periodo.dt.month
+
+df_mes = df[
+    (df["ref_ano"] == int(ano)) & (df["ref_mes"] == int(mes))
 ].copy()
 
 saidas = df_mes[(df_mes["valor"] < 0) & ~df_mes["ignorar"]].copy()
@@ -228,14 +272,15 @@ if pagina == "📊 DRE":
     st.title("📊 DRE do mês")
     st.caption(
         f"{int(mes):02d}/{int(ano)} · entradas, menos cartões e "
-        "despesas da conta, até o saldo"
+        f"despesas da conta, até o saldo · cartão: {modo_cartao.lower()}"
     )
 
     base, banco_f, conta_f = filtros_topo(df_mes, "dre")
 
     o1, o2 = st.columns([3, 1])
     extras = o1.multiselect(
-        "Ignorar categorias no DRE (além dos pagamentos de fatura)",
+        "Ignorar categorias no DRE (além de fatura e transferência "
+        "da mesma titularidade)",
         cats
     )
     mostrar_sub = o2.checkbox("Mostrar subcategorias")
@@ -287,6 +332,70 @@ if pagina == "📊 DRE":
             "porque não têm banco associado."
         )
 
+    with st.expander("🔎 Conferir cartão com a fatura da Pluggy"):
+        try:
+            cartoes = carregar_cartoes()
+        except Exception as erro:
+            cartoes = pd.DataFrame()
+            st.warning(f"Não consegui consultar os cartões: {erro}")
+
+        if not cartoes.empty:
+            linhas_cartao = []
+
+            for _, c in cartoes.iterrows():
+                lancamentos = df_mes[
+                    (df_mes["account_id"] == c["account_id"])
+                    & ~df_mes["ignorar"]
+                ]
+                total_app = -lancamentos["valor"].sum()
+                aberta = c["fatura_aberta"]
+
+                linhas_cartao.append({
+                    "Banco": c["banco"],
+                    "Cartão": c["cartao"],
+                    "Fatura aberta (Pluggy)": (
+                        moeda(aberta) if pd.notna(aberta) else "—"
+                    ),
+                    "Fechamento": c["fechamento"],
+                    "Vencimento": c["vencimento"],
+                    "Lançamentos no app (mês selecionado)": moeda(total_app),
+                    "Diferença": (
+                        moeda(aberta - total_app)
+                        if pd.notna(aberta) else "—"
+                    )
+                })
+
+            st.dataframe(
+                pd.DataFrame(linhas_cartao),
+                hide_index=True,
+                use_container_width=True
+            )
+            st.caption(
+                "A comparação só vale para o mês da fatura aberta. "
+                "Se a diferença não for zero, veja os lançamentos abaixo: "
+                "status PENDING é compra ainda na fatura aberta."
+            )
+
+        if st.checkbox("Ver lançamentos do cartão neste mês"):
+            cartao_mes = df_mes[df_mes["tipo_conta"] == "Crédito"]
+            st.dataframe(
+                cartao_mes[
+                    [
+                        "data",
+                        "banco",
+                        "descricao",
+                        "valor",
+                        "tipo_mov",
+                        "status",
+                        "operacao",
+                        "categoria_original",
+                        "ignorar"
+                    ]
+                ].sort_values("data", ascending=False),
+                hide_index=True,
+                use_container_width=True
+            )
+
 
 elif pagina == "💳 Gastos":
 
@@ -324,7 +433,8 @@ elif pagina == "💳 Gastos":
                 "categoria",
                 "subcategoria",
                 "pessoa",
-                "reembolsavel"
+                "reembolsavel",
+                "ignorar"
             ]
         ].sort_values("data", ascending=False),
         hide_index=True,
