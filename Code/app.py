@@ -11,7 +11,7 @@ from services.pluggy import (
 )
 from services import database as db
 from services.provisoes import ocorrencias_mes, proximas
-from services.dre import montar_dre
+from services.dre import montar_dre, detalhar
 from services.investimentos import (
     nome_tipo,
     nome_subtipo,
@@ -221,6 +221,7 @@ periodo = periodo.where(~proximo_mes, periodo + 1)
 
 df["ref_ano"] = periodo.dt.year
 df["ref_mes"] = periodo.dt.month
+df["ref_periodo"] = periodo.astype(str)
 
 df_mes = df[
     (df["ref_ano"] == int(ano)) & (df["ref_mes"] == int(mes))
@@ -318,12 +319,36 @@ if pagina == "📊 DRE":
         )
     )
     exibir["Valor"] = exibir["Valor"].map(moeda)
+    exibir = exibir[["Linha", "Valor", "% das entradas"]]
 
-    st.dataframe(
-        exibir[["Linha", "Valor", "% das entradas"]],
-        hide_index=True,
-        use_container_width=True,
-        height=min(900, 35 * (len(exibir) + 1) + 3)
+    altura = min(900, 35 * (len(exibir) + 1) + 3)
+
+    try:
+        evento = st.dataframe(
+            exibir,
+            hide_index=True,
+            use_container_width=True,
+            height=altura,
+            on_select="rerun",
+            selection_mode="single-row",
+            key="dre_tabela"
+        )
+        selecionadas = list(evento.selection.rows)
+    except TypeError:
+        st.dataframe(
+            exibir,
+            hide_index=True,
+            use_container_width=True,
+            height=altura
+        )
+        selecionadas = []
+        st.warning(
+            "Atualize o Streamlit (pip install -U streamlit) para "
+            "clicar nas linhas do DRE."
+        )
+
+    st.caption(
+        "Clique em uma linha para ver os lançamentos que a compõem."
     )
 
     if banco_f != "Todos" or conta_f != "Todas":
@@ -331,6 +356,99 @@ if pagina == "📊 DRE":
             "Com filtro de banco ou conta, as provisões ficam de fora, "
             "porque não têm banco associado."
         )
+
+    if selecionadas and selecionadas[0] < len(tabela):
+        linha_sel = tabela.iloc[selecionadas[0]]
+        bloco_sel = linha_sel["Bloco"]
+        cat_sel = linha_sel["Categoria"]
+        sub_sel = linha_sel["Subcategoria"]
+
+        bloco_sel = None if pd.isna(bloco_sel) else bloco_sel
+        cat_sel = None if pd.isna(cat_sel) else cat_sel
+        sub_sel = None if pd.isna(sub_sel) else sub_sel
+
+        st.divider()
+        st.subheader(f'Detalhe · {linha_sel["Linha"].strip()}')
+
+        if bloco_sel is None:
+            st.info(
+                "Selecione uma linha de entrada, cartão ou despesa "
+                "para ver os lançamentos."
+            )
+        elif bloco_sel in ("PROV_ENTRADA", "PROV_SAIDA"):
+            tipo_p = "Entrada" if bloco_sel == "PROV_ENTRADA" else "Saída"
+            itens_p = [
+                o for o in a_realizar
+                if o["tipo"] == tipo_p
+                and (
+                    cat_sel is None
+                    or (o["categoria"] or SEM_CAT) == cat_sel
+                )
+            ]
+
+            if itens_p:
+                st.dataframe(
+                    pd.DataFrame(itens_p)[
+                        ["data", "descricao", "tipo", "valor", "origem"]
+                    ],
+                    hide_index=True,
+                    use_container_width=True
+                )
+            else:
+                st.info("Nenhuma provisão nessa linha.")
+        else:
+            det = detalhar(base, bloco_sel, cat_sel, sub_sel)
+
+            if det.empty:
+                st.info("Nenhum lançamento nessa linha.")
+            else:
+                det = (
+                    det.assign(_abs=det["valor"].abs())
+                    .sort_values("_abs", ascending=False)
+                )[
+                    [
+                        "data",
+                        "banco",
+                        "tipo_conta",
+                        "descricao",
+                        "valor",
+                        "categoria",
+                        "subcategoria",
+                        "ref_periodo",
+                        "status",
+                        "operacao",
+                        "tipo_mov"
+                    ]
+                ].rename(columns={
+                    "data": "Data",
+                    "banco": "Banco",
+                    "tipo_conta": "Conta",
+                    "descricao": "Descrição",
+                    "valor": "Valor",
+                    "categoria": "Categoria",
+                    "subcategoria": "Subcategoria",
+                    "ref_periodo": "Mês de referência",
+                    "status": "Status",
+                    "operacao": "Operação",
+                    "tipo_mov": "Movimento (Pluggy)"
+                })
+
+                st.caption(
+                    f"{len(det)} lançamentos · soma {moeda(det['Valor'].sum())}"
+                    f" · valor da linha {moeda(linha_sel['Valor'])}"
+                )
+
+                st.dataframe(
+                    det,
+                    hide_index=True,
+                    use_container_width=True,
+                    column_config={
+                        "Valor": st.column_config.NumberColumn(
+                            "Valor",
+                            format="R$ %.2f"
+                        )
+                    }
+                )
 
     with st.expander("🔎 Conferir cartão com a fatura da Pluggy"):
         try:
@@ -378,20 +496,31 @@ if pagina == "📊 DRE":
 
         if st.checkbox("Ver lançamentos do cartão neste mês"):
             cartao_mes = df_mes[df_mes["tipo_conta"] == "Crédito"]
+            st.caption(
+                "'Movimento (Pluggy)' é o campo type da Pluggy: DEBIT é "
+                "dinheiro saindo (compra) e CREDIT é dinheiro entrando "
+                "(pagamento, estorno). Não é o tipo da conta."
+            )
             st.dataframe(
                 cartao_mes[
                     [
                         "data",
                         "banco",
+                        "tipo_conta",
                         "descricao",
                         "valor",
                         "tipo_mov",
                         "status",
                         "operacao",
                         "categoria_original",
+                        "ref_periodo",
                         "ignorar"
                     ]
-                ].sort_values("data", ascending=False),
+                ].rename(columns={
+                    "tipo_conta": "Conta",
+                    "tipo_mov": "Movimento (Pluggy)",
+                    "ref_periodo": "Mês de referência"
+                }).sort_values("data", ascending=False),
                 hide_index=True,
                 use_container_width=True
             )
