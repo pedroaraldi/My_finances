@@ -1698,15 +1698,41 @@ elif pagina == "📈 Investimentos":
         )
         st.stop()
 
+    msg_inv = st.session_state.pop("inv_msg", None)
+
+    if msg_inv:
+        st.success(msg_inv)
+
     inv = inv.copy()
     inv["tipo_nome"] = inv["type"].map(nome_tipo)
     inv["aplicacao"] = inv["subtype"].map(nome_subtipo)
     inv["taxa"] = inv.apply(formatar_taxa, axis=1)
+
+    # Saldo líquido digitado por você (para títulos em que a Pluggy não
+    # traz o saldo atual) substitui o saldo da Pluggy.
+    manuais = db.buscar_investimentos_manuais()
+
+    if "balance_pluggy" not in inv.columns:
+        inv["balance_pluggy"] = inv["balance"]
+
+    inv["saldo_manual"] = pd.to_numeric(
+        inv["id"].map(
+            lambda i: (manuais.get(str(i)) or {}).get("valor_liquido")
+        ),
+        errors="coerce"
+    )
+    inv["balance"] = inv["saldo_manual"].fillna(inv["balance"])
+
     inv["aplicado"] = inv["amountOriginal"].fillna(inv["amount"])
     inv["rendimento"] = inv["amountProfit"].fillna(
         inv["balance"] - inv["aplicado"]
     )
+    inv.loc[inv["saldo_manual"].notna(), "rendimento"] = (
+        inv["balance"] - inv["aplicado"]
+    )
     inv["dias"] = inv["dueDate"].map(dias_para)
+
+    inv_total = inv.copy()
 
     banco_inv = st.selectbox(
         "Banco",
@@ -1722,6 +1748,98 @@ elif pagina == "📈 Investimentos":
     i2.metric("Total aplicado", moeda(inv["aplicado"].sum()))
     i3.metric("Rendimento", moeda(inv["rendimento"].sum()))
     i4.metric("Aplicações", len(inv))
+
+    with st.expander(
+        "✏️ Corrigir saldo líquido (quando a Pluggy não traz)"
+    ):
+        st.caption(
+            "Alguns títulos, como Tesouro no Inter, vêm sem saldo atual "
+            "da Pluggy. Digite o valor líquido que o app do banco mostra. "
+            "Ele substitui o saldo da Pluggy e o rendimento passa a ser "
+            "líquido menos aplicado. O valor não se atualiza sozinho: a "
+            "data da última atualização aparece na tabela. Apague a célula "
+            "para voltar ao saldo da Pluggy."
+        )
+
+        tab_manual = pd.DataFrame(
+            {
+                "Banco": inv_total["banco"].values,
+                "Nome": inv_total["name"].values,
+                "Aplicado": inv_total["aplicado"].values,
+                "Saldo na Pluggy": inv_total["balance_pluggy"].values,
+                "Saldo líquido manual": inv_total["saldo_manual"].values,
+                "Atualizado em": [
+                    (manuais.get(str(i)) or {}).get("atualizado") or ""
+                    for i in inv_total["id"]
+                ]
+            },
+            index=inv_total["id"].astype(str).values
+        ).sort_values("Saldo na Pluggy")
+
+        versao_inv = st.session_state.get("inv_manual_v", 0)
+
+        with st.form("form_inv_manual"):
+            editado_manual = st.data_editor(
+                tab_manual,
+                key=f"inv_manual_{versao_inv}",
+                hide_index=True,
+                use_container_width=True,
+                disabled=[
+                    "Banco",
+                    "Nome",
+                    "Aplicado",
+                    "Saldo na Pluggy",
+                    "Atualizado em"
+                ],
+                column_config={
+                    "Aplicado": st.column_config.NumberColumn(
+                        "Aplicado",
+                        format="R$ %.2f"
+                    ),
+                    "Saldo na Pluggy": st.column_config.NumberColumn(
+                        "Saldo na Pluggy",
+                        format="R$ %.2f"
+                    ),
+                    "Saldo líquido manual": st.column_config.NumberColumn(
+                        "Saldo líquido manual",
+                        format="R$ %.2f",
+                        min_value=0.0
+                    )
+                }
+            )
+            enviar_manual = st.form_submit_button(
+                "💾 Salvar saldos",
+                type="primary"
+            )
+
+        if enviar_manual:
+            alterados = 0
+
+            for id_, linha_m in editado_manual.iterrows():
+                novo_m = linha_m["Saldo líquido manual"]
+                antigo_m = tab_manual.loc[id_, "Saldo líquido manual"]
+
+                novo_v = None if pd.isna(novo_m) else float(novo_m)
+                antigo_v = None if pd.isna(antigo_m) else float(antigo_m)
+
+                if novo_v == antigo_v:
+                    continue
+
+                if novo_v is None:
+                    db.remover_investimento_manual(id_)
+                else:
+                    db.salvar_investimento_manual(id_, novo_v)
+
+                alterados += 1
+
+            if alterados:
+                st.session_state["inv_manual_v"] = versao_inv + 1
+                st.session_state["inv_msg"] = (
+                    f"{alterados} saldo(s) atualizado(s)."
+                )
+                st.rerun()
+            else:
+                st.info("Nenhuma alteração para salvar.")
 
     st.divider()
     st.subheader("Por banco")

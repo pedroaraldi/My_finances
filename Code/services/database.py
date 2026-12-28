@@ -59,6 +59,12 @@ def inicializar():
             inicio TEXT NOT NULL,
             origem_transacao_id TEXT UNIQUE
         );
+
+        CREATE TABLE IF NOT EXISTS investimentos_manuais (
+            investimento_id TEXT PRIMARY KEY,
+            valor_liquido REAL NOT NULL,
+            atualizado TEXT NOT NULL
+        );
         """)
 
         colunas = [
@@ -439,3 +445,45 @@ def sincronizar_reembolso(
             date.today().isoformat(),
             transacao_id
         ))
+
+
+# ---------- investimentos: saldo líquido digitado ----------
+
+def buscar_investimentos_manuais():
+    with conectar() as conn:
+        return {
+            r["investimento_id"]: {
+                "valor_liquido": r["valor_liquido"],
+                "atualizado": r["atualizado"]
+            }
+            for r in conn.execute(
+                "SELECT investimento_id, valor_liquido, atualizado "
+                "FROM investimentos_manuais"
+            ).fetchall()
+        }
+
+
+def salvar_investimento_manual(investimento_id, valor_liquido):
+    with conectar() as conn:
+        conn.execute("""
+            INSERT INTO investimentos_manuais
+            (investimento_id, valor_liquido, atualizado)
+            VALUES (?, ?, ?)
+            ON CONFLICT(investimento_id)
+            DO UPDATE SET
+                valor_liquido = excluded.valor_liquido,
+                atualizado = excluded.atualizado
+        """, (
+            investimento_id,
+            float(valor_liquido),
+            date.today().isoformat()
+        ))
+
+
+def remover_investimento_manual(investimento_id):
+    with conectar() as conn:
+        conn.execute(
+            "DELETE FROM investimentos_manuais "
+            "WHERE investimento_id = ?",
+            (investimento_id,)
+        )
