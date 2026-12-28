@@ -11,6 +11,7 @@ from services.pluggy import (
     carregar_investimentos
 )
 from services import database as db
+from services.compras import adicionar_data_compra, datas_de_compra
 from services.provisoes import ocorrencias_mes, proximas
 from services.dre import montar_dre, detalhar
 from services.parcelas import marcar_parcelas, projetar, normalizar
@@ -97,6 +98,7 @@ if st.sidebar.button("🔄 Atualizar dados"):
     carregar_saldos.clear()
     carregar_investimentos.clear()
     carregar_traducoes_pluggy.clear()
+    datas_de_compra.clear()
     st.rerun()
 
 incluir_parcelas = st.sidebar.checkbox(
@@ -1653,6 +1655,7 @@ elif pagina == "📈 Investimentos":
     try:
         with st.spinner("Consultando investimentos na Pluggy..."):
             inv, erros_inv = carregar_investimentos()
+            inv = adicionar_data_compra(inv) if not inv.empty else inv
     except Exception as erro:
         st.error("Não foi possível consultar os investimentos.")
         st.code(str(erro))
@@ -1764,6 +1767,34 @@ elif pagina == "📈 Investimentos":
             return f"{pct:.2f}%".replace(".", ",")
         return "—"
 
+    def texto_compra(linha):
+        compra = linha["data_compra"]
+
+        if compra is None or pd.isna(compra):
+            return "—"
+
+        return compra.strftime("%d/%m/%Y")
+
+    def texto_equivalente(linha):
+        compra = linha["data_compra"]
+
+        if compra is None or pd.isna(compra):
+            return "—"
+
+        if linha["aplicado"] <= 0 or linha["balance"] <= 0:
+            return "—"
+
+        dias_compra = (hoje - compra).days
+
+        if dias_compra < 30:
+            return "—"
+
+        taxa = (
+            (linha["balance"] / linha["aplicado"]) ** (365 / dias_compra) - 1
+        )
+
+        return f"{taxa * 100:.2f}% a.a.".replace(".", ",")
+
     def texto_pm(linha):
         if linha["type"] == "EQUITY" and pd.notna(linha["preco_medio"]):
             return moeda(linha["preco_medio"])
@@ -1786,11 +1817,13 @@ elif pagina == "📈 Investimentos":
         ).values,
         "Banco": ativos["banco"].values,
         "Nome": ativos["nome_curto"].values,
+        "Compra": ativos.apply(texto_compra, axis=1).values,
         "Saldo": ativos["balance"].map(moeda).values,
         "Investido": ativos["aplicado"].map(moeda).values,
         "Rendimento": ativos["rendimento"].map(moeda).values,
         "Rentab.": ativos.apply(texto_rentabilidade, axis=1).values,
         "Taxa": ativos["taxa"].values,
+        "Equiv. a.a.": ativos.apply(texto_equivalente, axis=1).values,
         "PM": ativos.apply(texto_pm, axis=1).values,
         "Cotação": ativos.apply(texto_cotacao, axis=1).values
     })
@@ -1799,6 +1832,12 @@ elif pagina == "📈 Investimentos":
         tabela_ativos,
         hide_index=True,
         use_container_width=True
+    )
+
+    st.caption(
+        "Equiv. a.a. = taxa anual que daria o mesmo resultado desde a "
+        "data da compra, sem contar dividendos e JCP recebidos. Para "
+        "várias compras, usa a data média ponderada pelo valor."
     )
 
     st.subheader("Rendimentos recebidos na conta")
