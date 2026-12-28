@@ -85,7 +85,7 @@ pagina = st.sidebar.radio(
     "Navegação",
     [
         "📊 DRE",
-        "💳 Gastos",
+        "💳 Movimentações",
         "🗃️ Cadastros",
         "🧾 Provisões",
         "📈 Investimentos"
@@ -918,14 +918,14 @@ if pagina == "📊 DRE":
             )
 
 
-elif pagina == "💳 Gastos":
+elif pagina == "💳 Movimentações":
 
-    st.title("💳 Gastos")
+    st.title("💳 Movimentações")
     seletor_mes("gastos")
     st.caption(
-        f"{int(mes):02d}/{int(ano)} · veja os gastos e ajuste direto na "
-        "tabela, depois clique em Salvar. Nas parcelas, o ajuste vale "
-        "para a compra inteira."
+        f"{int(mes):02d}/{int(ano)} · veja as movimentações e ajuste "
+        "direto na tabela, depois clique em Salvar. Nas parcelas, o "
+        "ajuste vale para a compra inteira."
     )
 
     mensagem = st.session_state.pop("ajuste_msg", None)
@@ -1233,6 +1233,41 @@ elif pagina == "🗃️ Cadastros":
                     st.success("Cartões salvos!")
                     st.rerun()
 
+            configurados = {
+                acc: f'{cfg["banco"]} · {cfg["cartao"]}'
+                for acc, cfg in cfg_atual.items()
+            }
+
+            if configurados:
+                st.divider()
+                st.subheader("🗑️ Remover configuração de cartão")
+                st.caption(
+                    "Apaga os dias que você cadastrou. O cartão volta a "
+                    "usar as datas informadas pela Pluggy."
+                )
+
+                alvo_cartao = st.selectbox(
+                    "Cartão",
+                    list(configurados.keys()),
+                    format_func=lambda x: configurados[x],
+                    key="cartao_excluir"
+                )
+                ok_cartao = st.checkbox(
+                    "Confirmo a remoção",
+                    key="cartao_excluir_ok"
+                )
+
+                def _remover_cartao(account_id):
+                    db.excluir_cartao_config(account_id)
+                    st.session_state["cartao_excluir_ok"] = False
+
+                st.button(
+                    "🗑️ Remover configuração",
+                    disabled=not ok_cartao,
+                    on_click=_remover_cartao,
+                    args=(alvo_cartao,)
+                )
+
     # ---------------- categorias ----------------
     with aba_categorias:
         n1, n2 = st.columns(2)
@@ -1275,28 +1310,68 @@ elif pagina == "🗃️ Cadastros":
         st.divider()
 
         todas = db.listar_categorias()
+        raizes = [c for c in todas if c["pai_id"] == 0]
 
-        for raiz in [c for c in todas if c["pai_id"] == 0]:
+        for raiz in raizes:
             filhos = [c for c in todas if c["pai_id"] == raiz["id"]]
             origem = "Pluggy" if raiz["origem"] == "pluggy" else "Manual"
 
             with st.expander(
                 f'{raiz["nome"]} · {origem} · {len(filhos)} sub'
             ):
-                for filho in filhos:
-                    a, b = st.columns([5, 1])
-                    a.write(f'↳ {filho["nome"]}')
-                    if b.button("🗑️", key=f'del_{filho["id"]}'):
-                        db.excluir_categoria(filho["id"])
-                        st.rerun()
+                if not filhos:
+                    st.caption("Sem subcategorias.")
 
-                if raiz["origem"] == "manual":
-                    if st.button(
-                        "Excluir categoria (e subcategorias)",
-                        key=f'del_{raiz["id"]}'
-                    ):
-                        db.excluir_categoria(raiz["id"])
-                        st.rerun()
+                for filho in filhos:
+                    st.write(f'↳ {filho["nome"]}')
+
+        st.divider()
+        st.subheader("🗑️ Excluir categoria ou subcategoria")
+        st.caption(
+            "Excluir uma categoria remove também as subcategorias e as "
+            "metas dela, e os lançamentos que você ajustou para ela "
+            "voltam para a categoria original da Pluggy. Excluir uma "
+            "subcategoria deixa os lançamentos dela sem subcategoria. "
+            "Criar uma categoria com o mesmo nome a traz de volta."
+        )
+
+        opcoes_excluir = {}
+
+        for raiz in raizes:
+            opcoes_excluir[raiz["id"]] = (
+                f'{raiz["nome"]} (categoria inteira)'
+            )
+
+            for filho in todas:
+                if filho["pai_id"] == raiz["id"]:
+                    opcoes_excluir[filho["id"]] = (
+                        f'{raiz["nome"]} › {filho["nome"]}'
+                    )
+
+        if not opcoes_excluir:
+            st.info("Nenhuma categoria cadastrada.")
+        else:
+            alvo_excluir = st.selectbox(
+                "O que excluir?",
+                list(opcoes_excluir.keys()),
+                format_func=lambda x: opcoes_excluir[x],
+                key="cat_excluir"
+            )
+            ok_excluir = st.checkbox(
+                "Confirmo a exclusão",
+                key="cat_excluir_ok"
+            )
+
+            def _excluir_categoria(categoria_id):
+                db.excluir_categoria(categoria_id)
+                st.session_state["cat_excluir_ok"] = False
+
+            st.button(
+                "🗑️ Excluir",
+                disabled=not ok_excluir,
+                on_click=_excluir_categoria,
+                args=(alvo_excluir,)
+            )
 
     # ---------------- traduções ----------------
     with aba_traducoes:
@@ -1371,6 +1446,9 @@ elif pagina == "🗃️ Cadastros":
 
         st.divider()
 
+        def _excluir_meta(categoria_meta):
+            db.excluir_meta(categoria_meta)
+
         for categoria, limite in metas.items():
 
             gasto = abs(
@@ -1385,15 +1463,25 @@ elif pagina == "🗃️ Cadastros":
                 else 0
             )
 
-            st.write(f"**{categoria}**")
+            col_meta, col_excluir = st.columns([8, 1])
 
-            st.progress(
+            col_meta.write(f"**{categoria}**")
+
+            col_meta.progress(
                 min(percentual, 1.0)
             )
 
-            st.caption(
+            col_meta.caption(
                 f"{moeda(gasto)} de {moeda(limite)} "
                 f"| Restante: {moeda(limite - gasto)}"
+            )
+
+            col_excluir.button(
+                "🗑️",
+                key=f"del_meta_{categoria}",
+                help="Excluir esta meta",
+                on_click=_excluir_meta,
+                args=(categoria,)
             )
 
 
