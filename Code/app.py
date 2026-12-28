@@ -30,6 +30,7 @@ st.set_page_config(
 
 SEM_CAT = "Sem categoria"
 SEM_SUB = "(sem subcategoria)"
+PAGINA_MOVIMENTACOES = "💳 Movimentações"
 
 COLUNAS_EDITAVEIS = [
     "Reembolsável",
@@ -77,19 +78,39 @@ def nome_curto(nome, tamanho=40):
     return texto[:tamanho - 1].rstrip() + "…"
 
 
+def ir_para_movimentacao(mov_id, descricao):
+    """Abre a página Movimentações mostrando só esta movimentação."""
+    st.session_state["mov_foco"] = {
+        "id": mov_id,
+        "descricao": descricao
+    }
+    st.session_state["nav_pendente"] = PAGINA_MOVIMENTACOES
+    st.rerun()
+
+
+def _limpar_foco():
+    st.session_state.pop("mov_foco", None)
+
+
 db.inicializar()
 
 st.sidebar.title("💰 Minhas Finanças")
+
+# A troca de página pedida por um clique precisa ser aplicada antes de
+# o menu ser criado.
+if "nav_pendente" in st.session_state:
+    st.session_state["pagina"] = st.session_state.pop("nav_pendente")
 
 pagina = st.sidebar.radio(
     "Navegação",
     [
         "📊 DRE",
-        "💳 Movimentações",
+        PAGINA_MOVIMENTACOES,
         "🗃️ Cadastros",
         "🧾 Provisões",
         "📈 Investimentos"
-    ]
+    ],
+    key="pagina"
 )
 
 if st.sidebar.button("🔄 Atualizar dados"):
@@ -745,6 +766,7 @@ if pagina == "📊 DRE":
                     .sort_values("_abs", ascending=False)
                 )[
                     [
+                        "id",
                         "data",
                         "banco",
                         "tipo_conta",
@@ -760,6 +782,7 @@ if pagina == "📊 DRE":
                         "tipo_mov"
                     ]
                 ].rename(columns={
+                    "id": "Id",
                     "data": "Data",
                     "banco": "Banco",
                     "tipo_conta": "Conta",
@@ -778,12 +801,19 @@ if pagina == "📊 DRE":
                 st.caption(
                     f"{len(det)} lançamentos · soma {moeda(det['Valor'].sum())}"
                     f" · valor da linha {moeda(linha_sel['Valor'])}"
+                    " · clique numa linha para abrir em Movimentações"
                 )
 
-                st.dataframe(
+                evento_det = st.dataframe(
                     det,
                     hide_index=True,
                     use_container_width=True,
+                    on_select="rerun",
+                    selection_mode="single-row",
+                    key=f"sel_dre_{posicao_sel}",
+                    column_order=[
+                        c for c in det.columns if c != "Id"
+                    ],
                     column_config={
                         "Valor": st.column_config.NumberColumn(
                             "Valor",
@@ -791,6 +821,13 @@ if pagina == "📊 DRE":
                         )
                     }
                 )
+
+                if evento_det.selection.rows:
+                    escolhida = det.iloc[evento_det.selection.rows[0]]
+                    ir_para_movimentacao(
+                        escolhida["Id"],
+                        escolhida["Descrição"]
+                    )
 
     with st.expander("🔎 Conferir cartão com a fatura da Pluggy"):
         cartao_total = df[df["tipo_conta"] == "Crédito"]
@@ -918,7 +955,7 @@ if pagina == "📊 DRE":
             )
 
 
-elif pagina == "💳 Movimentações":
+elif pagina == PAGINA_MOVIMENTACOES:
 
     st.title("💳 Movimentações")
     seletor_mes("gastos")
@@ -932,6 +969,18 @@ elif pagina == "💳 Movimentações":
 
     if mensagem:
         st.success(mensagem)
+
+    foco = st.session_state.get("mov_foco")
+
+    if foco:
+        st.info(
+            "Mostrando só a movimentação selecionada: "
+            f'{foco["descricao"]}'
+        )
+        st.button(
+            "↩️ Voltar à lista do mês",
+            on_click=_limpar_foco
+        )
 
     base, _, _ = filtros_topo(df_mes, "gastos")
 
@@ -965,6 +1014,10 @@ elif pagina == "💳 Movimentações":
 
     if filtro_cat != "Todas":
         base = base[base["categoria"] == filtro_cat]
+
+    # Com uma movimentação em foco, ignora mês e filtros.
+    if foco:
+        base = df[df["id"] == foco["id"]].copy()
 
     todas_subs = sorted({s for lista in mapa.values() for s in lista})
     opcoes_cat = sorted(set(cats) | set(base["categoria"]))
@@ -1334,7 +1387,8 @@ elif pagina == "🗃️ Cadastros":
             "subcategorias e as metas dela, e os lançamentos que você "
             "ajustou para ela voltam para a categoria original da "
             "Pluggy. Excluir uma subcategoria deixa os lançamentos dela "
-            "sem subcategoria."
+            "sem subcategoria. Clique numa movimentação para abri-la em "
+            "Movimentações."
         )
 
         larg_cat = [0.6, 5, 1.6, 2.2, 0.8]
@@ -1400,8 +1454,9 @@ elif pagina == "🗃️ Cadastros":
                     movs_cat.sort_values(
                         ["data", "hora"],
                         ascending=False
-                    )[["banco", "data", "descricao", "valor"]]
+                    )[["id", "banco", "data", "descricao", "valor"]]
                     .rename(columns={
+                        "id": "Id",
                         "banco": "Banco",
                         "data": "Data",
                         "descricao": "Descrição",
@@ -1410,10 +1465,14 @@ elif pagina == "🗃️ Cadastros":
                 )
                 tabela_movs["Data"] = tabela_movs["Data"].astype(str)
 
-                st.dataframe(
+                evento_cat = st.dataframe(
                     tabela_movs,
                     hide_index=True,
                     use_container_width=True,
+                    on_select="rerun",
+                    selection_mode="single-row",
+                    key=f'sel_cat_{raiz["id"]}',
+                    column_order=["Banco", "Data", "Descrição", "Valor"],
                     column_config={
                         "Valor": st.column_config.NumberColumn(
                             "Valor",
@@ -1421,6 +1480,15 @@ elif pagina == "🗃️ Cadastros":
                         )
                     }
                 )
+
+                if evento_cat.selection.rows:
+                    escolhida = tabela_movs.iloc[
+                        evento_cat.selection.rows[0]
+                    ]
+                    ir_para_movimentacao(
+                        escolhida["Id"],
+                        escolhida["Descrição"]
+                    )
 
     # ---------------- traduções ----------------
     with aba_traducoes:
