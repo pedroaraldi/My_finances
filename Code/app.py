@@ -52,6 +52,18 @@ def indice(lista, valor):
     return lista.index(valor) if valor in lista else 0
 
 
+def nome_curto(nome, tamanho=40):
+    texto = str(nome or "").strip()
+
+    if texto.upper().startswith("CDB") and "nubank" in texto.lower():
+        return "CDB Nubank"
+
+    if len(texto) <= tamanho:
+        return texto
+
+    return texto[:tamanho - 1].rstrip() + "…"
+
+
 db.inicializar()
 
 st.sidebar.title("💰 Minhas Finanças")
@@ -63,8 +75,7 @@ pagina = st.sidebar.radio(
         "💳 Gastos",
         "🗃️ Cadastros",
         "🧾 Provisões",
-        "📈 Investimentos",
-        "📅 Agenda"
+        "📈 Investimentos"
     ]
 )
 
@@ -120,6 +131,11 @@ if incluir_parcelas:
 
     if not projetadas.empty:
         df = pd.concat([df, projetadas], ignore_index=True)
+
+if "hora" not in df.columns:
+    df["hora"] = ""
+
+df["hora"] = df["hora"].fillna("")
 
 # Chave da compra parcelada: todas as parcelas da mesma compra (reais e
 # projetadas) compartilham a chave, e o ajuste vale para a compra toda.
@@ -267,34 +283,12 @@ df["reembolsavel"] = [
     for i, o, k in zip(df["id"], df["origem_id"], df["compra_chave"])
 ]
 
-st.sidebar.divider()
-
 hoje = date.today()
 
-# O seletor de Mês/Ano é preenchido mais abaixo, depois de calcular os
-# períodos, mas fica aqui no topo da barra lateral.
-seletor_mes = st.sidebar.container()
-
-modo_cartao = st.sidebar.radio(
-    "Cartão agrupado por",
-    ["Ciclo da fatura", "Mês da compra"],
-    help=(
-        "Ciclo da fatura: compras depois do dia de fechamento "
-        "entram na fatura seguinte, como no banco."
-    )
-)
-
-mes_fatura = st.sidebar.radio(
-    "Fatura conta no mês do",
-    ["Fechamento", "Pagamento"],
-    index=1,
-    help=(
-        "Pagamento: a fatura entra no mês em que você paga. Se a "
-        "fatura fecha em dezembro e você paga dia 05, ela aparece em "
-        "janeiro (precisa do dia de pagamento em Cadastros). "
-        "Fechamento: entra no mês em que fecha."
-    )
-)
+# Cartão agrupado pelo ciclo da fatura e fatura contada no mês do
+# pagamento: eram as opções padrão e agora são fixas.
+modo_cartao = "Ciclo da fatura"
+mes_fatura = "Pagamento"
 
 # Mês de referência de cada lançamento. No cartão, usa o dia de
 # fechamento cadastrado (ou o que a Pluggy informa) para montar o
@@ -337,7 +331,7 @@ if mes_fatura == "Pagamento":
     )
     periodo = periodo.where(~paga_no_mes_seguinte, periodo + 1)
 
-# ---------- seletor único de Mês/Ano ----------
+# ---------- mês/ano selecionado ----------
 periodo_hoje = pd.Period(hoje, freq="M")
 periodos_validos = periodo.dropna()
 
@@ -355,14 +349,31 @@ opcoes_meses = [
     for p in pd.period_range(inicio_meses, fim_meses, freq="M")
 ]
 
-mes_ano = seletor_mes.selectbox(
-    "Mês/Ano",
-    opcoes_meses,
-    index=opcoes_meses.index(periodo_hoje.strftime("%m/%Y")),
-    key="mes_ano"
+mes_escolhido = st.session_state.get("mes_sel")
+mes_ano = (
+    mes_escolhido
+    if mes_escolhido in opcoes_meses
+    else periodo_hoje.strftime("%m/%Y")
 )
 mes = int(mes_ano[:2])
 ano = int(mes_ano[3:])
+
+
+def _trocar_mes(chave):
+    st.session_state["mes_sel"] = st.session_state[f"mes_{chave}"]
+
+
+def seletor_mes(chave):
+    coluna, _ = st.columns([1, 4])
+    coluna.selectbox(
+        "Mês/Ano",
+        opcoes_meses,
+        index=opcoes_meses.index(mes_ano),
+        key=f"mes_{chave}",
+        on_change=_trocar_mes,
+        args=(chave,)
+    )
+
 
 df["ref_ano"] = periodo.dt.year
 df["ref_mes"] = periodo.dt.month
@@ -526,50 +537,17 @@ def config_classificacao(opcoes_cat, opcoes_sub):
 if pagina == "📊 DRE":
 
     st.title("📊 DRE do mês")
-    st.caption(
-        f"{int(mes):02d}/{int(ano)} · entradas, menos cartões, "
-        f"parcelas e despesas da conta, até o saldo · cartão: "
-        f"{modo_cartao.lower()} · fatura no mês do {mes_fatura.lower()}"
-    )
+    seletor_mes("dre")
 
-    base, banco_f, conta_f = filtros_topo(df_mes, "dre")
-
-    x1, x2 = st.columns(2)
-
-    extras = x1.multiselect(
-        "Ignorar categorias no DRE (além de fatura e transferência "
-        "da mesma titularidade)",
-        cats
-    )
-    termos_txt = x2.text_input(
-        "Ignorar lançamentos que contenham (separe por vírgula)",
-        placeholder="ex.: nu pagamentos, fatura"
-    )
-
-    base = base.copy()
-    base["ignorar"] = base["ignorar"] | base["categoria"].isin(extras)
-
-    termos = [
-        t.strip().lower() for t in termos_txt.split(",") if t.strip()
-    ]
-
-    if termos:
-        texto_base = base["descricao"].fillna("").str.lower()
-        mascara = pd.Series(False, index=base.index)
-
-        for t in termos:
-            mascara = mascara | texto_base.str.contains(t, regex=False)
-
-        base["ignorar"] = base["ignorar"] | mascara
+    base = df_mes.copy()
 
     prov_ent = {}
     prov_sai = {}
 
-    if banco_f == "Todos" and conta_f == "Todas":
-        for o in a_realizar:
-            chave = o["categoria"] or SEM_CAT
-            alvo = prov_ent if o["tipo"] == "Entrada" else prov_sai
-            alvo[chave] = alvo.get(chave, 0) + o["valor"]
+    for o in a_realizar:
+        chave = o["categoria"] or SEM_CAT
+        alvo = prov_ent if o["tipo"] == "Entrada" else prov_sai
+        alvo[chave] = alvo.get(chave, 0) + o["valor"]
 
     tabela, total_entradas, saldo, saldo_proj = montar_dre(
         base,
@@ -584,24 +562,14 @@ if pagina == "📊 DRE":
     except Exception:
         saldos_contas = pd.DataFrame()
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Entradas", moeda(total_entradas))
-    m2.metric("Saldo do mês", moeda(saldo))
-    m3.metric("Saldo projetado", moeda(saldo_proj))
-
-    if saldos_contas.empty:
-        m4.metric("Saldo em conta corrente", "—")
-    else:
-        m4.metric(
-            "Saldo em conta corrente",
-            moeda(saldos_contas["saldo"].sum())
-        )
+    if not saldos_contas.empty:
         por_banco_saldo = saldos_contas.groupby("banco")["saldo"].sum()
-        st.caption(
-            "Saldo atual por banco: "
-            + " · ".join(
-                f"{b} {moeda(v)}" for b, v in por_banco_saldo.items()
-            )
+        linha_saldos = " · ".join(
+            f"{b} {moeda(v)}" for b, v in por_banco_saldo.items()
+        )
+        st.markdown(
+            "**Saldo atual por banco:** "
+            + linha_saldos.replace("$", "\\$")
         )
 
     # ---------- grupos expansíveis (+/-) ----------
@@ -709,12 +677,6 @@ if pagina == "📊 DRE":
                 args=(i,),
                 help="Ver os lançamentos desta linha"
             )
-
-    if banco_f != "Todos" or conta_f != "Todas":
-        st.caption(
-            "Com filtro de banco ou conta, as provisões ficam de fora, "
-            "porque não têm banco associado."
-        )
 
     posicao_sel = st.session_state.get("dre_detalhe")
 
@@ -945,6 +907,7 @@ if pagina == "📊 DRE":
 elif pagina == "💳 Gastos":
 
     st.title("💳 Gastos")
+    seletor_mes("gastos")
     st.caption(
         f"{int(mes):02d}/{int(ano)} · veja os gastos e ajuste direto na "
         "tabela, depois clique em Salvar. Nas parcelas, o ajuste vale "
@@ -961,7 +924,7 @@ elif pagina == "💳 Gastos":
     f1, f2, f3, f4 = st.columns(4)
     busca = f1.text_input("Buscar na descrição")
     filtro_cat = f2.selectbox("Categoria atual", ["Todas"] + cats)
-    so_saidas = f3.checkbox("Só saídas", value=True)
+    filtro_tipo = f3.selectbox("Tipo", ["Saída", "Entrada", "Todos"])
     ver_ignorados = f4.checkbox(
         "Mostrar ignorados",
         value=False,
@@ -971,8 +934,10 @@ elif pagina == "💳 Gastos":
         )
     )
 
-    if so_saidas:
+    if filtro_tipo == "Saída":
         base = base[base["valor"] < 0]
+    elif filtro_tipo == "Entrada":
+        base = base[base["valor"] > 0]
 
     if not ver_ignorados:
         base = base[~base["ignorar"]]
@@ -996,7 +961,10 @@ elif pagina == "💳 Gastos":
     versao = st.session_state.get("ajuste_v", 0)
 
     tem_parcela = base["parcela"].fillna("") != ""
-    avista = base[~tem_parcela].sort_values("data", ascending=False)
+    avista = base[~tem_parcela].sort_values(
+        ["data", "hora"],
+        ascending=False
+    )
     parcelado = base[tem_parcela]
 
     # ---------------- tabela à vista ----------------
@@ -1009,8 +977,8 @@ elif pagina == "💳 Gastos":
             {
                 "Reembolsável": avista["reembolsavel"].astype(bool).values,
                 "Data": avista["data"].astype(str).values,
+                "Hora": avista["hora"].fillna("").values,
                 "Banco": avista["banco"].values,
-                "Conta": avista["tipo_conta"].values,
                 "Descrição": avista["descricao"].fillna("").values,
                 "Valor": avista["valor"].values,
                 "Categoria": avista["categoria"].values,
@@ -1031,7 +999,7 @@ elif pagina == "💳 Gastos":
                 use_container_width=True,
                 height=min(600, 35 * (len(tab_avista) + 1) + 3),
                 disabled=[
-                    "Data", "Banco", "Conta", "Descrição", "Valor"
+                    "Data", "Hora", "Banco", "Descrição", "Valor"
                 ],
                 column_config={
                     **config_comum,
@@ -1152,27 +1120,6 @@ elif pagina == "💳 Gastos":
                 "Total da compra"
             )
             finalizar_salvamento(s, inv)
-
-    st.divider()
-    st.subheader("Análise por pessoa")
-
-    pessoas = (
-        base[(base["valor"] < 0) & ~base["ignorar"]]
-        .groupby("pessoa")["valor"]
-        .sum()
-        .abs()
-        .reset_index()
-    )
-
-    if not pessoas.empty:
-        st.plotly_chart(
-            px.bar(
-                pessoas,
-                x="pessoa",
-                y="valor"
-            ),
-            use_container_width=True
-        )
 
 
 elif pagina == "🗃️ Cadastros":
@@ -1386,6 +1333,7 @@ elif pagina == "🗃️ Cadastros":
 
     # ---------------- metas ----------------
     with aba_metas:
+        seletor_mes("metas")
         st.caption(
             f"Gasto de {int(mes):02d}/{int(ano)} contra a meta mensal "
             "de cada categoria."
@@ -1678,6 +1626,16 @@ elif pagina == "🧾 Provisões":
 
 elif pagina == "📈 Investimentos":
 
+    st.markdown(
+        """
+        <style>
+        div[data-testid="stMetricValue"] { font-size: 1.35rem; }
+        div[data-testid="stMetricLabel"] p { font-size: 0.85rem; }
+        </style>
+        """,
+        unsafe_allow_html=True
+    )
+
     st.title("📈 Investimentos")
 
     try:
@@ -1693,46 +1651,20 @@ elif pagina == "📈 Investimentos":
 
     if inv.empty:
         st.info(
-            "A Pluggy não retornou investimentos para os bancos "
+            "Nenhum investimento ativo foi encontrado nos bancos "
             "conectados."
         )
         st.stop()
-
-    msg_inv = st.session_state.pop("inv_msg", None)
-
-    if msg_inv:
-        st.success(msg_inv)
 
     inv = inv.copy()
     inv["tipo_nome"] = inv["type"].map(nome_tipo)
     inv["aplicacao"] = inv["subtype"].map(nome_subtipo)
     inv["taxa"] = inv.apply(formatar_taxa, axis=1)
-
-    # Saldo líquido digitado por você (para títulos em que a Pluggy não
-    # traz o saldo atual) substitui o saldo da Pluggy.
-    manuais = db.buscar_investimentos_manuais()
-
-    if "balance_pluggy" not in inv.columns:
-        inv["balance_pluggy"] = inv["balance"]
-
-    inv["saldo_manual"] = pd.to_numeric(
-        inv["id"].map(
-            lambda i: (manuais.get(str(i)) or {}).get("valor_liquido")
-        ),
-        errors="coerce"
+    inv["aplicado"] = (
+        inv["amountOriginal"].fillna(inv["amount"]).fillna(0)
     )
-    inv["balance"] = inv["saldo_manual"].fillna(inv["balance"])
-
-    inv["aplicado"] = inv["amountOriginal"].fillna(inv["amount"])
-    inv["rendimento"] = inv["amountProfit"].fillna(
-        inv["balance"] - inv["aplicado"]
-    )
-    inv.loc[inv["saldo_manual"].notna(), "rendimento"] = (
-        inv["balance"] - inv["aplicado"]
-    )
+    inv["rendimento"] = inv["balance"] - inv["aplicado"]
     inv["dias"] = inv["dueDate"].map(dias_para)
-
-    inv_total = inv.copy()
 
     banco_inv = st.selectbox(
         "Banco",
@@ -1749,99 +1681,6 @@ elif pagina == "📈 Investimentos":
     i3.metric("Rendimento", moeda(inv["rendimento"].sum()))
     i4.metric("Aplicações", len(inv))
 
-    with st.expander(
-        "✏️ Corrigir saldo líquido (quando a Pluggy não traz)"
-    ):
-        st.caption(
-            "Alguns títulos, como Tesouro no Inter, vêm sem saldo atual "
-            "da Pluggy. Digite o valor líquido que o app do banco mostra. "
-            "Ele substitui o saldo da Pluggy e o rendimento passa a ser "
-            "líquido menos aplicado. O valor não se atualiza sozinho: a "
-            "data da última atualização aparece na tabela. Apague a célula "
-            "para voltar ao saldo da Pluggy."
-        )
-
-        tab_manual = pd.DataFrame(
-            {
-                "Banco": inv_total["banco"].values,
-                "Nome": inv_total["name"].values,
-                "Aplicado": inv_total["aplicado"].values,
-                "Saldo na Pluggy": inv_total["balance_pluggy"].values,
-                "Saldo líquido manual": inv_total["saldo_manual"].values,
-                "Atualizado em": [
-                    (manuais.get(str(i)) or {}).get("atualizado") or ""
-                    for i in inv_total["id"]
-                ]
-            },
-            index=inv_total["id"].astype(str).values
-        ).sort_values("Saldo na Pluggy")
-
-        versao_inv = st.session_state.get("inv_manual_v", 0)
-
-        with st.form("form_inv_manual"):
-            editado_manual = st.data_editor(
-                tab_manual,
-                key=f"inv_manual_{versao_inv}",
-                hide_index=True,
-                use_container_width=True,
-                disabled=[
-                    "Banco",
-                    "Nome",
-                    "Aplicado",
-                    "Saldo na Pluggy",
-                    "Atualizado em"
-                ],
-                column_config={
-                    "Aplicado": st.column_config.NumberColumn(
-                        "Aplicado",
-                        format="R$ %.2f"
-                    ),
-                    "Saldo na Pluggy": st.column_config.NumberColumn(
-                        "Saldo na Pluggy",
-                        format="R$ %.2f"
-                    ),
-                    "Saldo líquido manual": st.column_config.NumberColumn(
-                        "Saldo líquido manual",
-                        format="R$ %.2f",
-                        min_value=0.0
-                    )
-                }
-            )
-            enviar_manual = st.form_submit_button(
-                "💾 Salvar saldos",
-                type="primary"
-            )
-
-        if enviar_manual:
-            alterados = 0
-
-            for id_, linha_m in editado_manual.iterrows():
-                novo_m = linha_m["Saldo líquido manual"]
-                antigo_m = tab_manual.loc[id_, "Saldo líquido manual"]
-
-                novo_v = None if pd.isna(novo_m) else float(novo_m)
-                antigo_v = None if pd.isna(antigo_m) else float(antigo_m)
-
-                if novo_v == antigo_v:
-                    continue
-
-                if novo_v is None:
-                    db.remover_investimento_manual(id_)
-                else:
-                    db.salvar_investimento_manual(id_, novo_v)
-
-                alterados += 1
-
-            if alterados:
-                st.session_state["inv_manual_v"] = versao_inv + 1
-                st.session_state["inv_msg"] = (
-                    f"{alterados} saldo(s) atualizado(s)."
-                )
-                st.rerun()
-            else:
-                st.info("Nenhuma alteração para salvar.")
-
-    st.divider()
     st.subheader("Por banco")
 
     por_banco = (
@@ -1855,19 +1694,19 @@ elif pagina == "📈 Investimentos":
         .reset_index()
     )
 
-    st.plotly_chart(
-        px.bar(
-            por_banco,
-            x="banco",
-            y="saldo",
-            labels={"banco": "Banco", "saldo": "Saldo (R$)"}
-        ),
-        use_container_width=True
-    )
+    total_banco = pd.DataFrame([{
+        "banco": "Total",
+        "saldo": por_banco["saldo"].sum(),
+        "aplicado": por_banco["aplicado"].sum(),
+        "rendimento": por_banco["rendimento"].sum(),
+        "aplicacoes": por_banco["aplicacoes"].sum()
+    }])
 
-    exibir_banco = por_banco.copy()
+    exibir_banco = pd.concat([por_banco, total_banco], ignore_index=True)
+
     for col in ["saldo", "aplicado", "rendimento"]:
         exibir_banco[col] = exibir_banco[col].map(moeda)
+
     exibir_banco.columns = [
         "Banco", "Saldo", "Aplicado", "Rendimento", "Aplicações"
     ]
@@ -1877,108 +1716,53 @@ elif pagina == "📈 Investimentos":
         use_container_width=True
     )
 
-    st.subheader("Por aplicação")
+    st.subheader("Ativos")
 
-    por_aplicacao = (
-        inv.groupby(["banco", "tipo_nome", "aplicacao"])
-        .agg(
-            saldo=("balance", "sum"),
-            quantidade=("id", "count")
-        )
-        .reset_index()
-        .sort_values("saldo", ascending=False)
-    )
-
-    st.plotly_chart(
-        px.treemap(
-            por_aplicacao[por_aplicacao["saldo"] > 0],
-            path=["banco", "tipo_nome", "aplicacao"],
-            values="saldo"
-        ),
-        use_container_width=True
-    )
-
-    st.subheader("Detalhamento")
-
-    detalhe = inv[
-        [
-            "banco",
-            "name",
-            "tipo_nome",
-            "aplicacao",
-            "issuer",
-            "balance",
-            "aplicado",
-            "rendimento",
-            "taxa",
-            "issueDate",
-            "dueDate",
-            "dias",
-            "gracePeriodDate"
-        ]
-    ].sort_values("balance", ascending=False).copy()
-
-    for col in ["balance", "aplicado", "rendimento"]:
-        detalhe[col] = detalhe[col].map(
-            lambda v: moeda(v) if pd.notna(v) else "—"
-        )
-
-    detalhe.columns = [
-        "Banco",
-        "Nome",
-        "Tipo",
-        "Aplicação",
-        "Emissor",
-        "Saldo líquido",
-        "Aplicado",
-        "Rendimento",
-        "Taxa",
-        "Aplicado em",
-        "Vencimento",
-        "Dias p/ vencer",
-        "Carência até"
+    ativos = inv.copy()
+    ativos["nome_curto"] = [
+        nome_curto(n) for n in ativos["name"]
     ]
+    ativos["_ordem"] = ativos["dueDate"].map(
+        lambda d: d if pd.notna(d) else date.max
+    )
+    ativos = ativos.sort_values(["_ordem", "banco"])
+
+    def texto_rentabilidade(linha):
+        if linha["aplicado"] > 0:
+            pct = linha["rendimento"] / linha["aplicado"] * 100
+            return f"{pct:.2f}%".replace(".", ",")
+        return "—"
+
+    def texto_cotacao(linha):
+        if pd.isna(linha["cotacao_fechamento"]):
+            return "—"
+        texto = moeda(linha["cotacao_fechamento"])
+        if linha["data_cotacao"]:
+            texto += f" ({linha['data_cotacao']:%d/%m})"
+        return texto
+
+    tabela_ativos = pd.DataFrame({
+        "Vencimento": ativos["dueDate"].map(
+            lambda d: d.strftime("%d/%m/%Y") if pd.notna(d) else "—"
+        ).values,
+        "Dias": ativos["dias"].map(
+            lambda v: str(int(v)) if pd.notna(v) else "—"
+        ).values,
+        "Banco": ativos["banco"].values,
+        "Nome": ativos["nome_curto"].values,
+        "Saldo": ativos["balance"].map(moeda).values,
+        "Investido": ativos["aplicado"].map(moeda).values,
+        "Rendimento": ativos["rendimento"].map(moeda).values,
+        "Rentab.": ativos.apply(texto_rentabilidade, axis=1).values,
+        "Taxa": ativos["taxa"].values,
+        "Cotação": ativos.apply(texto_cotacao, axis=1).values
+    })
 
     st.dataframe(
-        detalhe,
+        tabela_ativos,
         hide_index=True,
         use_container_width=True
     )
-
-    st.subheader("Próximos vencimentos")
-
-    venc = inv[inv["dueDate"].notna() & (inv["dias"] >= 0)].copy()
-
-    if venc.empty:
-        st.info("Nenhuma aplicação com vencimento futuro informado.")
-    else:
-        venc = venc.sort_values("dueDate")
-        venc["mes"] = venc["dueDate"].map(
-            lambda d: d.strftime("%Y-%m")
-        )
-
-        st.plotly_chart(
-            px.bar(
-                venc.groupby("mes")["balance"].sum().reset_index(),
-                x="mes",
-                y="balance",
-                labels={"mes": "Mês do vencimento", "balance": "Saldo (R$)"}
-            ),
-            use_container_width=True
-        )
-
-        tabela_venc = venc[
-            ["dueDate", "dias", "banco", "name", "balance", "taxa"]
-        ].copy()
-        tabela_venc["balance"] = tabela_venc["balance"].map(moeda)
-        tabela_venc.columns = [
-            "Vencimento", "Dias", "Banco", "Nome", "Saldo", "Taxa"
-        ]
-        st.dataframe(
-            tabela_venc,
-            hide_index=True,
-            use_container_width=True
-        )
 
     st.subheader("Rendimentos recebidos na conta")
 
@@ -1998,15 +1782,22 @@ elif pagina == "📈 Investimentos":
     else:
         rend["mes"] = rend["data"].map(lambda d: d.strftime("%Y-%m"))
 
-        st.plotly_chart(
-            px.bar(
-                rend.groupby("mes")["valor"].sum().reset_index(),
-                x="mes",
-                y="valor",
-                labels={"mes": "Mês", "valor": "Recebido (R$)"}
-            ),
-            use_container_width=True
+        rend_mes = rend.groupby("mes")["valor"].sum().reset_index()
+        rend_mes["texto"] = rend_mes["valor"].map(moeda)
+
+        grafico_rend = px.bar(
+            rend_mes,
+            x="mes",
+            y="valor",
+            text="texto",
+            labels={"mes": "Mês", "valor": "Recebido (R$)"}
         )
+        grafico_rend.update_traces(
+            textposition="outside",
+            cliponaxis=False
+        )
+
+        st.plotly_chart(grafico_rend, use_container_width=True)
 
         st.dataframe(
             rend.sort_values("data", ascending=False)[
@@ -2015,19 +1806,3 @@ elif pagina == "📈 Investimentos":
             hide_index=True,
             use_container_width=True
         )
-
-    st.caption(
-        "A Pluggy informa o vencimento e o rendimento acumulado, mas "
-        "não um calendário de pagamento de juros. Os juros que já caíram "
-        "na conta aparecem na lista acima."
-    )
-
-
-elif pagina == "📅 Agenda":
-
-    st.title("📅 Agenda financeira")
-
-    st.info(
-        "Próxima etapa: unir vencimentos de renda fixa, reembolsos "
-        "e valores a receber em uma só linha do tempo."
-    )

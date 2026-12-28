@@ -86,6 +86,33 @@ def consultar_transacoes(api_key, account_id):
     return transacoes
 
 
+def _hora_local(texto):
+    """Hora do lançamento no fuso de São Paulo, ou vazio.
+
+    Quando a Pluggy manda só a data (meia-noite local ou UTC), não há
+    hora real e devolvemos vazio.
+    """
+    if not texto:
+        return ""
+
+    try:
+        momento = pd.to_datetime(texto, utc=True)
+    except (ValueError, TypeError):
+        return ""
+
+    if pd.isna(momento):
+        return ""
+
+    if (
+        momento.second == 0
+        and momento.minute == 0
+        and momento.hour in (0, 3)
+    ):
+        return ""
+
+    return momento.tz_convert("America/Sao_Paulo").strftime("%H:%M")
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def carregar_transacoes():
     api_key = autenticar()
@@ -136,6 +163,8 @@ def carregar_transacoes():
     df = pd.DataFrame(registros)
 
     if not df.empty:
+        df["hora"] = df["data"].map(_hora_local)
+
         df["data"] = pd.to_datetime(
             df["data"],
             errors="coerce",
