@@ -33,6 +33,10 @@ def inicializar():
             UNIQUE (nome, pai_id)
         );
 
+        CREATE TABLE IF NOT EXISTS categorias_excluidas (
+            nome TEXT PRIMARY KEY
+        );
+
         CREATE TABLE IF NOT EXISTS traducoes (
             original TEXT PRIMARY KEY,
             traducao TEXT NOT NULL
@@ -176,6 +180,14 @@ def salvar_cartao_config(
         ))
 
 
+def excluir_cartao_config(account_id):
+    with conectar() as conn:
+        conn.execute(
+            "DELETE FROM cartoes_config WHERE account_id = ?",
+            (account_id,)
+        )
+
+
 # ---------- metas ----------
 
 def salvar_meta(categoria, valor):
@@ -198,15 +210,28 @@ def buscar_metas():
         }
 
 
+def excluir_meta(categoria):
+    with conectar() as conn:
+        conn.execute(
+            "DELETE FROM metas WHERE categoria = ?",
+            (categoria,)
+        )
+
+
 # ---------- categorias e subcategorias ----------
 
 def garantir_categorias(nomes, origem="manual"):
     with conectar() as conn:
+        excluidas = {
+            r["nome"]
+            for r in conn.execute("SELECT nome FROM categorias_excluidas")
+        }
+
         for nome in nomes:
             if nome is None:
                 continue
             nome = str(nome).strip()
-            if not nome or nome == "Pendente":
+            if not nome or nome == "Pendente" or nome in excluidas:
                 continue
             conn.execute(
                 "INSERT OR IGNORE INTO categorias "
@@ -250,21 +275,76 @@ def criar_categoria(nome, pai_id=0):
                 "VALUES (?, ?, 'manual')",
                 (nome, pai_id)
             )
+            if pai_id == 0:
+                conn.execute(
+                    "DELETE FROM categorias_excluidas WHERE nome = ?",
+                    (nome,)
+                )
         return True
     except sqlite3.IntegrityError:
         return False
 
 
 def excluir_categoria(categoria_id):
+    """Exclui uma categoria (com as subcategorias) ou uma subcategoria.
+
+    Categoria: fica registrada como excluída, para não voltar quando vier
+    da Pluggy; os ajustes manuais dela voltam para a categoria original
+    da Pluggy e as metas dela são removidas. Subcategoria: os
+    lançamentos ajustados ficam sem subcategoria.
+    """
     with conectar() as conn:
-        conn.execute(
-            "DELETE FROM categorias WHERE pai_id = ?",
+        linha = conn.execute(
+            "SELECT nome, pai_id FROM categorias WHERE id = ?",
             (categoria_id,)
-        )
-        conn.execute(
-            "DELETE FROM categorias WHERE id = ?",
-            (categoria_id,)
-        )
+        ).fetchone()
+
+        if not linha:
+            return
+
+        if linha["pai_id"] == 0:
+            nome = linha["nome"]
+
+            conn.execute(
+                "INSERT OR IGNORE INTO categorias_excluidas (nome) "
+                "VALUES (?)",
+                (nome,)
+            )
+            conn.execute(
+                "DELETE FROM categorias WHERE pai_id = ?",
+                (categoria_id,)
+            )
+            conn.execute(
+                "DELETE FROM categorias WHERE id = ?",
+                (categoria_id,)
+            )
+            conn.execute(
+                "UPDATE classificacoes "
+                "SET categoria = 'Pendente', subcategoria = NULL "
+                "WHERE categoria = ?",
+                (nome,)
+            )
+            conn.execute(
+                "DELETE FROM metas WHERE categoria = ?",
+                (nome,)
+            )
+        else:
+            pai = conn.execute(
+                "SELECT nome FROM categorias WHERE id = ?",
+                (linha["pai_id"],)
+            ).fetchone()
+
+            conn.execute(
+                "DELETE FROM categorias WHERE id = ?",
+                (categoria_id,)
+            )
+
+            if pai:
+                conn.execute(
+                    "UPDATE classificacoes SET subcategoria = NULL "
+                    "WHERE categoria = ? AND subcategoria = ?",
+                    (pai["nome"], linha["nome"])
+                )
 
 
 def listar_categorias():
