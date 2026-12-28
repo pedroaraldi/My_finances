@@ -441,7 +441,10 @@ def carregar_investimentos():
             "taxes", "taxes2", "quantity", "rate", "fixedAnnualRate",
             "annualRate", "lastMonthRate", "lastTwelveMonthsRate"
         ]:
-            df[coluna] = pd.to_numeric(df[coluna], errors="coerce")
+            df[coluna] = pd.to_numeric(
+                df[coluna],
+                errors="coerce"
+            ).astype(float)
 
         # Alguns bancos (ex.: renda variável na B3) mandam o saldo líquido
         # zerado. Nesse caso usamos o primeiro valor positivo entre:
