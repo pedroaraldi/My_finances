@@ -284,6 +284,60 @@ def consultar_investimentos(api_key, item_id):
     return resultados
 
 
+def consultar_transacoes_investimento(api_key, investimento_id):
+    resultados = []
+    pagina = 1
+
+    while pagina <= 20:
+        response = requests.get(
+            f"{BASE_URL}/investments/{investimento_id}/transactions",
+            headers={"X-API-KEY": api_key},
+            params={"page": pagina, "pageSize": 500},
+            timeout=60
+        )
+        response.raise_for_status()
+        dados = response.json()
+        resultados.extend(dados.get("results", []))
+
+        if pagina >= (dados.get("totalPages") or 1):
+            break
+
+        pagina += 1
+
+    return resultados
+
+
+def _posicao_por_transacoes(transacoes):
+    """Quantidade e custo atuais a partir do histórico de movimentos.
+
+    Compra soma quantidade e custo. Venda baixa a quantidade e o custo
+    na mesma proporção (custo médio). Come-cotas (TAX) baixa só a
+    quantidade. Quantidade zero ou negativa significa posição encerrada.
+    """
+    ordenadas = sorted(
+        transacoes,
+        key=lambda t: str(t.get("tradeDate") or t.get("date") or "")
+    )
+
+    quantidade = 0.0
+    custo = 0.0
+
+    for t in ordenadas:
+        tipo = str(t.get("type") or "").upper()
+        q = abs(float(t.get("quantity") or 0))
+        v = abs(float(t.get("amount") or 0))
+
+        if tipo == "BUY":
+            quantidade += q
+            custo += v
+        elif tipo in ("SELL", "TAX"):
+            if tipo == "SELL" and quantidade > 0:
+                custo -= custo * min(q / quantidade, 1.0)
+            quantidade -= q
+
+    return quantidade, max(custo, 0.0)
+
+
 def _aliquota_ir(dias):
     if dias <= 180:
         return 0.225
@@ -426,6 +480,51 @@ def carregar_investimentos():
         estimado = df.apply(_estimar_tesouro, axis=1)
         tem_estimativa = estimado.notna()
         df["saldo_estimado"] = tem_estimativa
+        df["sem_cotacao"] = False
         df.loc[tem_estimativa, "balance"] = estimado[tem_estimativa]
+
+        # Ações e fundos que a Pluggy zera: a posição vem do histórico de
+        # compras, vendas e come-cotas. Quantidade positiva = ainda tem.
+        # Saldo = quantidade x cotação (campo value). Sem cotação, usa o
+        # custo e marca em sem_cotacao.
+        precisa = (
+            df["type"].isin(["EQUITY", "MUTUAL_FUND"])
+            & (df["balance"] <= 0)
+            & ~df["saldo_estimado"]
+        )
+
+        for idx in df.index[precisa]:
+            try:
+                transacoes = consultar_transacoes_investimento(
+                    api_key,
+                    df.at[idx, "id"]
+                )
+            except Exception as erro:
+                erros.append(
+                    f"{df.at[idx, 'banco']} {df.at[idx, 'name']}: "
+                    f"transações indisponíveis ({erro})"
+                )
+                continue
+
+            quantidade, custo = _posicao_por_transacoes(transacoes)
+
+            if quantidade <= 0.001:
+                continue
+
+            preco = df.at[idx, "value"]
+            tem_preco = pd.notna(preco) and preco > 0
+
+            df.at[idx, "balance"] = (
+                quantidade * preco if tem_preco else custo
+            )
+            df.at[idx, "quantity"] = quantidade
+            df.at[idx, "amountOriginal"] = custo
+            df.at[idx, "saldo_estimado"] = True
+            df.at[idx, "sem_cotacao"] = not tem_preco
+
+        # Esconde o que está zerado: sem saldo e sem valor aplicado.
+        aplicado = df["amountOriginal"].fillna(df["amount"]).fillna(0)
+        ativo = (df["balance"] > 0) | (aplicado > 0)
+        df = df[ativo].reset_index(drop=True)
 
     return df, erros
