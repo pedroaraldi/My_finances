@@ -311,6 +311,8 @@ def carregar_investimentos():
                 "amount": i.get("amount"),
                 "amountOriginal": i.get("amountOriginal"),
                 "amountProfit": i.get("amountProfit"),
+                "amountWithdrawal": i.get("amountWithdrawal"),
+                "value": i.get("value"),
                 "taxes": i.get("taxes"),
                 "quantity": i.get("quantity"),
                 "rate": i.get("rate"),
@@ -330,10 +332,33 @@ def carregar_investimentos():
     if not df.empty:
         for coluna in [
             "balance", "amount", "amountOriginal", "amountProfit",
+            "amountWithdrawal", "value",
             "taxes", "quantity", "rate", "fixedAnnualRate",
             "annualRate", "lastMonthRate", "lastTwelveMonthsRate"
         ]:
             df[coluna] = pd.to_numeric(df[coluna], errors="coerce")
+
+        # Alguns bancos (ex.: renda variável na B3) mandam o saldo líquido
+        # zerado. Nesse caso usamos o primeiro valor positivo entre:
+        # cotação x quantidade, valor disponível para resgate e valor bruto.
+        df["balance_pluggy"] = df["balance"]
+
+        valor_mercado = df["value"].fillna(0) * df["quantity"].fillna(0)
+
+        candidatos = pd.concat(
+            [
+                df["balance"],
+                valor_mercado,
+                df["amountWithdrawal"],
+                df["amount"]
+            ],
+            axis=1
+        )
+        candidatos = candidatos.where(candidatos > 0)
+
+        df["balance"] = (
+            candidatos.bfill(axis=1).iloc[:, 0].fillna(0)
+        )
 
         for coluna in [
             "issueDate", "dueDate", "date", "gracePeriodDate"
