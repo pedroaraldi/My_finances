@@ -1312,66 +1312,115 @@ elif pagina == "🗃️ Cadastros":
         todas = db.listar_categorias()
         raizes = [c for c in todas if c["pai_id"] == 0]
 
-        for raiz in raizes:
-            filhos = [c for c in todas if c["pai_id"] == raiz["id"]]
-            origem = "Pluggy" if raiz["origem"] == "pluggy" else "Manual"
+        # Só movimentações reais, sem as parcelas projetadas.
+        reais_cat = df[~df["projetada"].fillna(False).astype(bool)]
 
-            with st.expander(
-                f'{raiz["nome"]} · {origem} · {len(filhos)} sub'
-            ):
-                if not filhos:
-                    st.caption("Sem subcategorias.")
+        if "cat_exp" not in st.session_state:
+            st.session_state["cat_exp"] = set()
 
-                for filho in filhos:
-                    st.write(f'↳ {filho["nome"]}')
+        def _alternar_cat(categoria_id):
+            estado = st.session_state["cat_exp"]
+            if categoria_id in estado:
+                estado.discard(categoria_id)
+            else:
+                estado.add(categoria_id)
 
-        st.divider()
-        st.subheader("🗑️ Excluir categoria ou subcategoria")
+        def _excluir_cat(categoria_id):
+            db.excluir_categoria(categoria_id)
+            st.session_state["cat_exp"].discard(categoria_id)
+
         st.caption(
-            "Excluir uma categoria remove também as subcategorias e as "
-            "metas dela, e os lançamentos que você ajustou para ela "
-            "voltam para a categoria original da Pluggy. Excluir uma "
-            "subcategoria deixa os lançamentos dela sem subcategoria. "
-            "Criar uma categoria com o mesmo nome a traz de volta."
+            "A lixeira exclui na hora. Excluir uma categoria remove as "
+            "subcategorias e as metas dela, e os lançamentos que você "
+            "ajustou para ela voltam para a categoria original da "
+            "Pluggy. Excluir uma subcategoria deixa os lançamentos dela "
+            "sem subcategoria."
         )
 
-        opcoes_excluir = {}
+        larg_cat = [0.6, 5, 1.6, 2.2, 0.8]
+
+        cab_cat = st.columns(larg_cat)
+        cab_cat[1].markdown("**Categoria**")
+        cab_cat[2].markdown("**Subcategorias**")
+        cab_cat[3].markdown("**Movimentações**")
+
+        if not raizes:
+            st.info("Nenhuma categoria cadastrada.")
 
         for raiz in raizes:
-            opcoes_excluir[raiz["id"]] = (
-                f'{raiz["nome"]} (categoria inteira)'
+            filhos = [c for c in todas if c["pai_id"] == raiz["id"]]
+            movs_cat = reais_cat[reais_cat["categoria"] == raiz["nome"]]
+            aberto = raiz["id"] in st.session_state["cat_exp"]
+
+            linha_cat = st.columns(larg_cat)
+
+            linha_cat[0].button(
+                "➖" if aberto else "➕",
+                key=f'tg_cat_{raiz["id"]}',
+                on_click=_alternar_cat,
+                args=(raiz["id"],)
+            )
+            linha_cat[1].markdown(f'**{raiz["nome"]}**')
+            linha_cat[2].markdown(str(len(filhos)))
+            linha_cat[3].markdown(str(len(movs_cat)))
+            linha_cat[4].button(
+                "🗑️",
+                key=f'del_cat_{raiz["id"]}',
+                help="Excluir esta categoria",
+                on_click=_excluir_cat,
+                args=(raiz["id"],)
             )
 
-            for filho in todas:
-                if filho["pai_id"] == raiz["id"]:
-                    opcoes_excluir[filho["id"]] = (
-                        f'{raiz["nome"]} › {filho["nome"]}'
-                    )
+            if not aberto:
+                continue
 
-        if not opcoes_excluir:
-            st.info("Nenhuma categoria cadastrada.")
-        else:
-            alvo_excluir = st.selectbox(
-                "O que excluir?",
-                list(opcoes_excluir.keys()),
-                format_func=lambda x: opcoes_excluir[x],
-                key="cat_excluir"
-            )
-            ok_excluir = st.checkbox(
-                "Confirmo a exclusão",
-                key="cat_excluir_ok"
-            )
+            for filho in filhos:
+                movs_sub = movs_cat[
+                    movs_cat["subcategoria"] == filho["nome"]
+                ]
+                linha_sub = st.columns(larg_cat)
 
-            def _excluir_categoria(categoria_id):
-                db.excluir_categoria(categoria_id)
-                st.session_state["cat_excluir_ok"] = False
+                linha_sub[1].markdown(
+                    f'&nbsp;&nbsp;&nbsp;&nbsp;↳ {filho["nome"]}',
+                    unsafe_allow_html=True
+                )
+                linha_sub[3].markdown(str(len(movs_sub)))
+                linha_sub[4].button(
+                    "🗑️",
+                    key=f'del_sub_{filho["id"]}',
+                    help="Excluir esta subcategoria",
+                    on_click=_excluir_cat,
+                    args=(filho["id"],)
+                )
 
-            st.button(
-                "🗑️ Excluir",
-                disabled=not ok_excluir,
-                on_click=_excluir_categoria,
-                args=(alvo_excluir,)
-            )
+            if movs_cat.empty:
+                st.caption("Nenhuma movimentação nesta categoria.")
+            else:
+                tabela_movs = (
+                    movs_cat.sort_values(
+                        ["data", "hora"],
+                        ascending=False
+                    )[["banco", "data", "descricao", "valor"]]
+                    .rename(columns={
+                        "banco": "Banco",
+                        "data": "Data",
+                        "descricao": "Descrição",
+                        "valor": "Valor"
+                    })
+                )
+                tabela_movs["Data"] = tabela_movs["Data"].astype(str)
+
+                st.dataframe(
+                    tabela_movs,
+                    hide_index=True,
+                    use_container_width=True,
+                    column_config={
+                        "Valor": st.column_config.NumberColumn(
+                            "Valor",
+                            format="R$ %.2f"
+                        )
+                    }
+                )
 
     # ---------------- traduções ----------------
     with aba_traducoes:
