@@ -1,14 +1,110 @@
-"""Mostra os campos numericos que a Pluggy devolve para cada investimento.
+"""Mostra o que a Pluggy devolve para cada investimento (Tesouro por padrao).
 
 Uso (dentro da pasta Code):
     python diagnostico_investimentos.py            # so Tesouro
     python diagnostico_investimentos.py todos      # todos os investimentos
 
+Para cada titulo imprime os campos numericos, os campos de texto e data,
+as transacoes do endpoint /investments/{id}/transactions e uma estimativa
+de valor bruto e liquido a partir das compras e da taxa anual.
+
 Nao grava nada e nao imprime credenciais.
 """
 import sys
+from datetime import date, datetime
 
-from services.pluggy import autenticar, itens, consultar_investimentos
+import requests
+
+from services.pluggy import (
+    BASE_URL,
+    autenticar,
+    itens,
+    consultar_investimentos
+)
+
+CAMPOS_EXTRAS = [
+    "status", "date", "code", "isin", "number", "owner",
+    "currencyCode", "issuer", "issueDate", "dueDate",
+    "gracePeriodDate", "rateType", "ratePeriodicity",
+    "couponPayment", "institution"
+]
+
+
+def consultar_transacoes_investimento(api_key, investimento_id):
+    resultados = []
+    pagina = 1
+
+    while pagina <= 20:
+        response = requests.get(
+            f"{BASE_URL}/investments/{investimento_id}/transactions",
+            headers={"X-API-KEY": api_key},
+            params={"page": pagina, "pageSize": 500},
+            timeout=60
+        )
+        response.raise_for_status()
+        dados = response.json()
+        resultados.extend(dados.get("results", []))
+
+        if pagina >= (dados.get("totalPages") or 1):
+            break
+
+        pagina += 1
+
+    return resultados
+
+
+def para_data(texto):
+    if not texto:
+        return None
+    try:
+        return datetime.fromisoformat(
+            str(texto).replace("Z", "+00:00")
+        ).date()
+    except ValueError:
+        return None
+
+
+def aliquota_ir(dias):
+    if dias <= 180:
+        return 0.225
+    if dias <= 360:
+        return 0.20
+    if dias <= 720:
+        return 0.175
+    return 0.15
+
+
+def estimar(transacoes, taxa_anual):
+    hoje = date.today()
+    taxa = (taxa_anual or 0) / 100
+    aplicado = 0.0
+    bruto = 0.0
+    ir = 0.0
+
+    for t in transacoes:
+        tipo = str(t.get("type") or "").upper()
+        quando = para_data(t.get("tradeDate") or t.get("date"))
+        valor = abs(float(t.get("amount") or 0))
+
+        if quando is None or valor == 0:
+            continue
+
+        if tipo == "BUY":
+            sinal = 1
+        elif tipo == "SELL":
+            sinal = -1
+        else:
+            continue
+
+        dias = (hoje - quando).days
+        atual = valor * (1 + taxa) ** (dias / 365)
+        lucro = atual - valor
+
+        aplicado += sinal * valor
+        bruto += sinal * atual
+        ir += sinal * lucro * aliquota_ir(dias)
+
+    return aplicado, bruto, ir
 
 
 def main():
@@ -48,7 +144,45 @@ def main():
                 if eh_numero:
                     print(f"   {campo}: {valor}")
 
+            print("   -- texto e datas --")
+            for campo in CAMPOS_EXTRAS:
+                print(f"   {campo}: {inv.get(campo)}")
+
+            print("   chaves devolvidas:", sorted(inv.keys()))
             print("   metadata:", inv.get("metadata"))
+
+            try:
+                transacoes = consultar_transacoes_investimento(
+                    api_key,
+                    inv.get("id")
+                )
+            except Exception as erro:
+                print(f"   transacoes: erro ao consultar: {erro}")
+                continue
+
+            print(f"   -- {len(transacoes)} transacoes --")
+            for t in transacoes:
+                print(
+                    "   ",
+                    t.get("tradeDate") or t.get("date"),
+                    t.get("type"),
+                    t.get("movementType"),
+                    "valor:", t.get("amount"),
+                    "qtd:", t.get("quantity"),
+                    "|", t.get("description")
+                )
+
+            if transacoes:
+                aplicado, bruto, ir = estimar(
+                    transacoes,
+                    inv.get("fixedAnnualRate") or inv.get("rate")
+                )
+                print("   -- estimativa pela taxa anual --")
+                print(f"   aplicado (compras): {aplicado:,.2f}")
+                print(f"   bruto estimado:     {bruto:,.2f}")
+                print(f"   IR estimado:        {ir:,.2f}")
+                print(f"   liquido estimado:   {bruto - ir:,.2f}")
+                print("   (sem tarifa de custodia da B3)")
 
     if not achou:
         print()
