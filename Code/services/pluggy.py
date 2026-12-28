@@ -1,5 +1,6 @@
 import os
-from datetime import date
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 
 import requests
 import pandas as pd
@@ -307,6 +308,71 @@ def consultar_transacoes_investimento(api_key, investimento_id):
     return resultados
 
 
+def _posicoes_manuais():
+    """Lê POSICOES_MANUAIS do .env: TICKER:quantidade:preço_médio.
+
+    Vários tickers separados por ponto e vírgula. Exemplo:
+        POSICOES_MANUAIS=WEGE3:140:33.90
+    Serve para ações cuja compra antiga não está no histórico da Pluggy.
+    """
+    posicoes = {}
+
+    for parte in os.getenv("POSICOES_MANUAIS", "").split(";"):
+        campos = [c.strip() for c in parte.split(":")]
+
+        if len(campos) != 3 or not campos[0]:
+            continue
+
+        try:
+            quantidade = float(campos[1].replace(",", "."))
+            preco_medio = float(campos[2].replace(",", "."))
+        except ValueError:
+            continue
+
+        posicoes[campos[0].upper()] = (quantidade, preco_medio)
+
+    return posicoes
+
+
+def _cotacao_fechamento(ticker):
+    """Fechamento do último pregão encerrado antes de hoje.
+
+    Usa o endpoint público de gráficos da Yahoo Finance (não oficial, sem
+    chave). Retorna (preço, data) ou (None, None).
+    """
+    simbolo = ticker.upper()
+
+    if not simbolo.endswith(".SA"):
+        simbolo += ".SA"
+
+    resposta = requests.get(
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{simbolo}",
+        params={"range": "10d", "interval": "1d"},
+        headers={"User-Agent": "Mozilla/5.0"},
+        timeout=20
+    )
+    resposta.raise_for_status()
+
+    resultado = resposta.json()["chart"]["result"][0]
+    datas = resultado.get("timestamp") or []
+    fechamentos = resultado["indicators"]["quote"][0].get("close") or []
+    hoje = date.today()
+    fuso = ZoneInfo("America/Sao_Paulo")
+
+    for carimbo, preco in reversed(list(zip(datas, fechamentos))):
+        if preco is None:
+            continue
+
+        dia = datetime.fromtimestamp(carimbo, tz=timezone.utc).astimezone(
+            fuso
+        ).date()
+
+        if dia < hoje:
+            return float(preco), dia
+
+    return None, None
+
+
 def _posicao_por_transacoes(transacoes):
     """Quantidade e custo atuais a partir do histórico de movimentos.
 
@@ -406,6 +472,7 @@ def carregar_investimentos():
                 "id": i.get("id"),
                 "banco": banco,
                 "name": i.get("name"),
+                "code": i.get("code"),
                 "type": i.get("type"),
                 "subtype": i.get("subtype"),
                 "issuer": i.get("issuer"),
@@ -484,12 +551,18 @@ def carregar_investimentos():
         tem_estimativa = estimado.notna()
         df["saldo_estimado"] = tem_estimativa
         df["sem_cotacao"] = False
+        df["cotacao_fechamento"] = float("nan")
+        df["data_cotacao"] = None
+        df["preco_medio"] = float("nan")
+        df["rentabilidade"] = float("nan")
         df.loc[tem_estimativa, "balance"] = estimado[tem_estimativa]
 
         # Ações e fundos que a Pluggy zera: a posição vem do histórico de
-        # compras, vendas e come-cotas. Quantidade positiva = ainda tem.
-        # Saldo = quantidade x cotação (campo value). Sem cotação, usa o
-        # custo e marca em sem_cotacao.
+        # compras, vendas e come-cotas (ou de POSICOES_MANUAIS, para ações
+        # com compra antiga fora do histórico). Quantidade positiva = ainda
+        # tem. Ação: saldo = quantidade x fechamento do último pregão. Fundo:
+        # quantidade x cota (campo value). Sem preço, usa o custo.
+        manuais = _posicoes_manuais()
         precisa = (
             df["type"].isin(["EQUITY", "MUTUAL_FUND"])
             & (df["balance"] <= 0)
@@ -497,19 +570,28 @@ def carregar_investimentos():
         )
 
         for idx in df.index[precisa]:
-            try:
-                transacoes = consultar_transacoes_investimento(
-                    api_key,
-                    df.at[idx, "id"]
-                )
-            except Exception as erro:
-                erros.append(
-                    f"{df.at[idx, 'banco']} {df.at[idx, 'name']}: "
-                    f"transações indisponíveis ({erro})"
-                )
-                continue
+            tipo = df.at[idx, "type"]
+            ticker = str(
+                df.at[idx, "code"] or df.at[idx, "name"] or ""
+            ).upper()
 
-            quantidade, custo = _posicao_por_transacoes(transacoes)
+            if tipo == "EQUITY" and ticker in manuais:
+                quantidade, preco_medio = manuais[ticker]
+                custo = quantidade * preco_medio
+            else:
+                try:
+                    transacoes = consultar_transacoes_investimento(
+                        api_key,
+                        df.at[idx, "id"]
+                    )
+                except Exception as erro:
+                    erros.append(
+                        f"{df.at[idx, 'banco']} {df.at[idx, 'name']}: "
+                        f"transações indisponíveis ({erro})"
+                    )
+                    continue
+
+                quantidade, custo = _posicao_por_transacoes(transacoes)
 
             if quantidade <= 0.001:
                 continue
@@ -517,13 +599,33 @@ def carregar_investimentos():
             preco = df.at[idx, "value"]
             tem_preco = pd.notna(preco) and preco > 0
 
-            df.at[idx, "balance"] = (
-                quantidade * preco if tem_preco else custo
-            )
+            if tipo == "EQUITY":
+                try:
+                    cotacao, data_cotacao = _cotacao_fechamento(ticker)
+                except Exception as erro:
+                    cotacao, data_cotacao = None, None
+                    erros.append(
+                        f"Cotação de {ticker} indisponível, usando o "
+                        f"custo ({erro})"
+                    )
+
+                if cotacao:
+                    preco = cotacao
+                    tem_preco = True
+                    df.at[idx, "cotacao_fechamento"] = cotacao
+                    df.at[idx, "data_cotacao"] = data_cotacao
+
+            saldo = quantidade * preco if tem_preco else custo
+
+            df.at[idx, "balance"] = saldo
             df.at[idx, "quantity"] = quantidade
             df.at[idx, "amountOriginal"] = custo
             df.at[idx, "saldo_estimado"] = True
             df.at[idx, "sem_cotacao"] = not tem_preco
+            df.at[idx, "preco_medio"] = custo / quantidade
+
+            if custo > 0:
+                df.at[idx, "rentabilidade"] = (saldo / custo - 1) * 100
 
         # Esconde o que está zerado: sem saldo e sem valor aplicado.
         aplicado = df["amountOriginal"].fillna(df["amount"]).fillna(0)
