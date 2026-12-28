@@ -1,4 +1,6 @@
 import os
+from datetime import date
+
 import requests
 import pandas as pd
 import streamlit as st
@@ -282,6 +284,53 @@ def consultar_investimentos(api_key, item_id):
     return resultados
 
 
+def _aliquota_ir(dias):
+    if dias <= 180:
+        return 0.225
+    if dias <= 360:
+        return 0.20
+    if dias <= 720:
+        return 0.175
+    return 0.15
+
+
+def _estimar_tesouro(linha):
+    """Saldo líquido de Tesouro que a Pluggy marcou como resgatado.
+
+    A Pluggy zera o saldo e a quantidade, mas mantém o valor aplicado e o
+    IR (taxes). Como o IR é a alíquota regressiva sobre o lucro, dá para
+    voltar ao bruto: bruto = aplicado + IR / alíquota. O líquido é o
+    bruto menos o IR. Não inclui tarifa de custódia da B3.
+    """
+    if linha["subtype"] != "TREASURY":
+        return None
+    if linha["status"] != "TOTAL_WITHDRAWAL":
+        return None
+    if linha["balance"] > 0:
+        return None
+
+    ir = linha["taxes"]
+    aplicado = linha["amountOriginal"]
+
+    if pd.isna(ir) or pd.isna(aplicado) or ir <= 0 or aplicado <= 0:
+        return None
+
+    compra = linha["purchaseDate"]
+    if pd.isna(compra):
+        compra = linha["issueDate"]
+    if pd.isna(compra):
+        return None
+
+    referencia = linha["date"]
+    if pd.isna(referencia):
+        referencia = date.today()
+
+    dias = (referencia - compra).days
+    bruto = aplicado + ir / _aliquota_ir(dias)
+
+    return bruto - ir
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def carregar_investimentos():
     api_key = autenticar()
@@ -314,6 +363,7 @@ def carregar_investimentos():
                 "amountWithdrawal": i.get("amountWithdrawal"),
                 "value": i.get("value"),
                 "taxes": i.get("taxes"),
+                "taxes2": i.get("taxes2"),
                 "quantity": i.get("quantity"),
                 "rate": i.get("rate"),
                 "rateType": i.get("rateType"),
@@ -322,6 +372,7 @@ def carregar_investimentos():
                 "lastMonthRate": i.get("lastMonthRate"),
                 "lastTwelveMonthsRate": i.get("lastTwelveMonthsRate"),
                 "issueDate": i.get("issueDate"),
+                "purchaseDate": i.get("purchaseDate"),
                 "dueDate": i.get("dueDate"),
                 "date": i.get("date"),
                 "gracePeriodDate": i.get("gracePeriodDate")
@@ -333,7 +384,7 @@ def carregar_investimentos():
         for coluna in [
             "balance", "amount", "amountOriginal", "amountProfit",
             "amountWithdrawal", "value",
-            "taxes", "quantity", "rate", "fixedAnnualRate",
+            "taxes", "taxes2", "quantity", "rate", "fixedAnnualRate",
             "annualRate", "lastMonthRate", "lastTwelveMonthsRate"
         ]:
             df[coluna] = pd.to_numeric(df[coluna], errors="coerce")
@@ -361,12 +412,20 @@ def carregar_investimentos():
         )
 
         for coluna in [
-            "issueDate", "dueDate", "date", "gracePeriodDate"
+            "issueDate", "purchaseDate", "dueDate", "date",
+            "gracePeriodDate"
         ]:
             df[coluna] = pd.to_datetime(
                 df[coluna],
                 errors="coerce",
                 utc=True
             ).dt.date
+
+        # Tesouro que a Pluggy marca como resgatado, mas que o banco ainda
+        # mostra: estima o líquido pelo IR que a própria Pluggy informa.
+        estimado = df.apply(_estimar_tesouro, axis=1)
+        tem_estimativa = estimado.notna()
+        df["saldo_estimado"] = tem_estimativa
+        df.loc[tem_estimativa, "balance"] = estimado[tem_estimativa]
 
     return df, erros
