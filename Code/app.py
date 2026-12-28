@@ -38,6 +38,18 @@ COLUNAS_EDITAVEIS = [
     "Restaurar"
 ]
 
+TIPOS_INV = {
+    "STOCK": "Ações",
+    "CDB": "CDB",
+    "TREASURY": "Tesouro",
+    "LCI": "LCI",
+    "LCA": "LCA",
+    "FIXED_INCOME_FUND": "Fundos",
+    "MULTIMARKET_FUND": "Fundos",
+    "STOCK_FUND": "Fundos",
+    "ETF": "Fundos"
+}
+
 
 def moeda(valor):
     return (
@@ -1659,6 +1671,11 @@ elif pagina == "📈 Investimentos":
     inv = inv.copy()
     inv["tipo_nome"] = inv["type"].map(nome_tipo)
     inv["aplicacao"] = inv["subtype"].map(nome_subtipo)
+    inv["classe"] = (
+        inv["subtype"].map(TIPOS_INV)
+        .fillna(inv["aplicacao"])
+        .fillna("Outros")
+    )
     inv["taxa"] = inv.apply(formatar_taxa, axis=1)
     inv["aplicado"] = (
         inv["amountOriginal"].fillna(inv["amount"]).fillna(0)
@@ -1666,14 +1683,28 @@ elif pagina == "📈 Investimentos":
     inv["rendimento"] = inv["balance"] - inv["aplicado"]
     inv["dias"] = inv["dueDate"].map(dias_para)
 
-    banco_inv = st.selectbox(
+    filtro_banco, filtro_classe = st.columns(2)
+
+    banco_inv = filtro_banco.selectbox(
         "Banco",
         ["Todos"] + sorted(inv["banco"].unique()),
         key="banco_inv"
     )
+    tipo_inv = filtro_classe.selectbox(
+        "Tipo",
+        ["Todos"] + sorted(inv["classe"].unique()),
+        key="tipo_inv"
+    )
 
     if banco_inv != "Todos":
         inv = inv[inv["banco"] == banco_inv]
+
+    if tipo_inv != "Todos":
+        inv = inv[inv["classe"] == tipo_inv]
+
+    if inv.empty:
+        st.info("Nenhum ativo com esses filtros.")
+        st.stop()
 
     i1, i2, i3, i4 = st.columns(4)
     i1.metric("Total investido (líquido)", moeda(inv["balance"].sum()))
@@ -1733,6 +1764,11 @@ elif pagina == "📈 Investimentos":
             return f"{pct:.2f}%".replace(".", ",")
         return "—"
 
+    def texto_pm(linha):
+        if linha["type"] == "EQUITY" and pd.notna(linha["preco_medio"]):
+            return moeda(linha["preco_medio"])
+        return "—"
+
     def texto_cotacao(linha):
         if pd.isna(linha["cotacao_fechamento"]):
             return "—"
@@ -1755,6 +1791,7 @@ elif pagina == "📈 Investimentos":
         "Rendimento": ativos["rendimento"].map(moeda).values,
         "Rentab.": ativos.apply(texto_rentabilidade, axis=1).values,
         "Taxa": ativos["taxa"].values,
+        "PM": ativos.apply(texto_pm, axis=1).values,
         "Cotação": ativos.apply(texto_cotacao, axis=1).values
     })
 
