@@ -1,16 +1,19 @@
-"""Mostra o que a Pluggy devolve para cada investimento (Tesouro por padrao).
+"""Mostra o que a Pluggy devolve para cada investimento.
 
 Uso (dentro da pasta Code):
     python diagnostico_investimentos.py            # so Tesouro
+    python diagnostico_investimentos.py variavel   # tudo que nao e renda fixa
     python diagnostico_investimentos.py todos      # todos os investimentos
 
-Para cada titulo imprime os campos numericos, os campos de texto e data,
-as transacoes do endpoint /investments/{id}/transactions e uma estimativa
-de valor bruto e liquido a partir das compras e da taxa anual.
+Para cada ativo imprime os campos numericos, os campos de texto e data e
+as transacoes do endpoint /investments/{id}/transactions. Nos modos
+tesouro e todos imprime tambem uma estimativa de valor bruto e liquido a
+partir das compras e da taxa anual.
 
 Nao grava nada e nao imprime credenciais.
 """
 import sys
+from collections import Counter
 from datetime import date, datetime
 
 import requests
@@ -24,7 +27,7 @@ from services.pluggy import (
 
 CAMPOS_EXTRAS = [
     "status", "date", "code", "isin", "number", "owner",
-    "currencyCode", "issuer", "issueDate", "dueDate",
+    "currencyCode", "issuer", "issueDate", "purchaseDate", "dueDate",
     "gracePeriodDate", "rateType", "ratePeriodicity",
     "couponPayment", "institution"
 ]
@@ -107,8 +110,35 @@ def estimar(transacoes, taxa_anual):
     return aplicado, bruto, ir
 
 
+def selecionado(inv, modo):
+    if modo == "todos":
+        return True
+    if modo == "variavel":
+        return inv.get("type") != "FIXED_INCOME"
+    return "tesouro" in (inv.get("name") or "").lower()
+
+
+def resumo(investimentos):
+    contagem = Counter()
+    zerados = Counter()
+
+    for inv in investimentos:
+        chave = f"{inv.get('type')} / {inv.get('subtype')}"
+        contagem[chave] += 1
+
+        sem_saldo = not (inv.get("balance") or 0)
+        sem_aplicado = not (inv.get("amountOriginal") or 0)
+
+        if sem_saldo and sem_aplicado:
+            zerados[chave] += 1
+
+    print("   resumo por tipo (total / com saldo e aplicado zerados):")
+    for chave, total in sorted(contagem.items()):
+        print(f"     {chave}: {total} / {zerados[chave]}")
+
+
 def main():
-    mostrar_todos = len(sys.argv) > 1 and sys.argv[1].lower() == "todos"
+    modo = sys.argv[1].lower() if len(sys.argv) > 1 else "tesouro"
     api_key = autenticar()
     achou = False
 
@@ -124,11 +154,12 @@ def main():
             continue
 
         print(f"[{banco}] {len(investimentos)} investimentos retornados")
+        resumo(investimentos)
 
         for inv in investimentos:
             nome = inv.get("name") or ""
 
-            if not mostrar_todos and "tesouro" not in nome.lower():
+            if not selecionado(inv, modo):
                 continue
 
             achou = True
@@ -172,7 +203,7 @@ def main():
                     "|", t.get("description")
                 )
 
-            if transacoes:
+            if transacoes and modo != "variavel":
                 aplicado, bruto, ir = estimar(
                     transacoes,
                     inv.get("fixedAnnualRate") or inv.get("rate")
@@ -186,9 +217,8 @@ def main():
 
     if not achou:
         print()
-        print("Nenhum investimento com 'tesouro' no nome.")
-        print("Rode com 'todos' para listar tudo:")
-        print("    python diagnostico_investimentos.py todos")
+        print(f"Nenhum investimento encontrado no modo '{modo}'.")
+        print("Modos: tesouro, variavel, todos")
 
 
 if __name__ == "__main__":
