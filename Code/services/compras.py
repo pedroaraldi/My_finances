@@ -4,6 +4,7 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 
+from services.operacoes import posicao_operacoes
 from services.pluggy import (
     autenticar,
     consultar_transacoes_investimento
@@ -88,7 +89,11 @@ def datas_de_compra(ids):
 
 
 def adicionar_data_compra(inv):
-    """Adiciona a coluna data_compra: manual, purchaseDate ou transações."""
+    """Adiciona a coluna data_compra.
+
+    Ordem: operacoes_manuais.csv, DATAS_MANUAIS, purchaseDate da Pluggy
+    e, por último, as transações de compra.
+    """
     inv = inv.copy()
     manuais = _datas_manuais()
 
@@ -99,6 +104,11 @@ def adicionar_data_compra(inv):
 
     def escolher(linha):
         ticker = str(linha["code"] or linha["name"] or "").upper()
+
+        posicao = posicao_operacoes(ticker)
+
+        if posicao and posicao["data_media"]:
+            return posicao["data_media"]
 
         if ticker in manuais:
             return manuais[ticker]

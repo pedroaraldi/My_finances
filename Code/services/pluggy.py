@@ -7,6 +7,8 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
+from services.operacoes import posicao_operacoes
+
 load_dotenv()
 
 BASE_URL = "https://api.pluggy.ai"
@@ -342,7 +344,7 @@ def _posicoes_manuais():
 
     Vários tickers separados por ponto e vírgula. Exemplo:
         POSICOES_MANUAIS=WEGE3:140:33.90
-    Serve para ações cuja compra antiga não está no histórico da Pluggy.
+    Alternativa simples ao operacoes_manuais.csv, que tem prioridade.
     """
     posicoes = {}
 
@@ -587,10 +589,11 @@ def carregar_investimentos():
         df.loc[tem_estimativa, "balance"] = estimado[tem_estimativa]
 
         # Ações e fundos que a Pluggy zera: a posição vem do histórico de
-        # compras, vendas e come-cotas (ou de POSICOES_MANUAIS, para ações
-        # com compra antiga fora do histórico). Quantidade positiva = ainda
-        # tem. Ação: saldo = quantidade x fechamento do último pregão. Fundo:
-        # quantidade x cota (campo value). Sem preço, usa o custo.
+        # operacoes_manuais.csv (compras, vendas e desdobramentos), de
+        # POSICOES_MANUAIS ou das transações da Pluggy. Quantidade positiva
+        # = ainda tem. Ação: saldo = quantidade x fechamento do último
+        # pregão. Fundo: quantidade x cota (campo value). Sem preço, usa o
+        # custo.
         manuais = _posicoes_manuais()
         precisa = (
             df["type"].isin(["EQUITY", "MUTUAL_FUND"])
@@ -604,7 +607,14 @@ def carregar_investimentos():
                 df.at[idx, "code"] or df.at[idx, "name"] or ""
             ).upper()
 
-            if tipo == "EQUITY" and ticker in manuais:
+            posicao_op = (
+                posicao_operacoes(ticker) if tipo == "EQUITY" else None
+            )
+
+            if posicao_op is not None:
+                quantidade = posicao_op["quantidade"]
+                custo = posicao_op["custo"]
+            elif tipo == "EQUITY" and ticker in manuais:
                 quantidade, preco_medio = manuais[ticker]
                 custo = quantidade * preco_medio
             else:
