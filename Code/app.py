@@ -320,10 +320,11 @@ df["reembolsavel"] = [
 
 hoje = date.today()
 
-# Cartão agrupado pelo ciclo da fatura e fatura contada no mês do
-# pagamento: eram as opções padrão e agora são fixas.
+# Cartão agrupado pelo ciclo da fatura, e cada fatura entra no mês em que
+# fecha: com fechamento no dia 29, as compras de 30/11 a 29/12 caem em
+# dezembro.
 modo_cartao = "Ciclo da fatura"
-mes_fatura = "Pagamento"
+mes_fatura = "Fechamento"
 
 # Mês de referência de cada lançamento. No cartão, usa o dia de
 # fechamento cadastrado (ou o que a Pluggy informa) para montar o
