@@ -31,9 +31,11 @@ st.set_page_config(
 SEM_CAT = "Sem categoria"
 SEM_SUB = "(sem subcategoria)"
 PAGINA_MOVIMENTACOES = "💳 Movimentações"
+PCT_REEMBOLSO_PADRAO = 50.0
 
 COLUNAS_EDITAVEIS = [
     "Reembolsável",
+    "% Reemb.",
     "Categoria",
     "Subcategoria",
     "Pessoa",
@@ -90,6 +92,12 @@ def ir_para_movimentacao(mov_id, descricao):
 
 def _limpar_foco():
     st.session_state.pop("mov_foco", None)
+
+
+def _pct_reembolso(valor):
+    if valor is None or pd.isna(valor):
+        return PCT_REEMBOLSO_PADRAO
+    return float(valor)
 
 
 db.inicializar()
@@ -318,13 +326,17 @@ df["reembolsavel"] = [
     for i, o, k in zip(df["id"], df["origem_id"], df["compra_chave"])
 ]
 
+df["reembolso_pct"] = [
+    _pct_reembolso(classificacao_de(i, o, k).get("reembolso_pct"))
+    for i, o, k in zip(df["id"], df["origem_id"], df["compra_chave"])
+]
+
 hoje = date.today()
 
-# Cartão agrupado pelo ciclo da fatura, e cada fatura entra no mês em que
-# fecha: com fechamento no dia 29, as compras de 30/11 a 29/12 caem em
-# dezembro.
+# Cartão agrupado pelo ciclo da fatura e fatura contada no mês do
+# pagamento: eram as opções padrão e agora são fixas.
 modo_cartao = "Ciclo da fatura"
-mes_fatura = "Fechamento"
+mes_fatura = "Pagamento"
 
 # Mês de referência de cada lançamento. No cartão, usa o dia de
 # fechamento cadastrado (ou o que a Pluggy informa) para montar o
@@ -495,28 +507,46 @@ def aplicar_edicoes(original, editado, col_valor):
         sub_valor = None if sub_novo == SEM_SUB else sub_novo
         pessoa_nova = (novo["Pessoa"] or "").strip() or "Sozinho"
 
+        pct_novo = min(
+            100.0,
+            max(0.0, _pct_reembolso(novo["% Reemb."]))
+        )
+        pct_antigo = _pct_reembolso(antigo["% Reemb."])
+
         db.salvar_classificacao(
             id_,
             cat_novo,
             sub_valor,
             pessoa_nova,
-            bool(novo["Reembolsável"])
+            bool(novo["Reembolsável"]),
+            pct_novo
         )
 
         if novo["Reembolsável"]:
             existente = db.buscar_reembolso(id_)
-            valor_r = (
-                existente["valor"]
-                if existente else abs(float(antigo[col_valor]))
-            )
+
+            if (
+                existente
+                and antigo["Reembolsável"]
+                and pct_novo == pct_antigo
+            ):
+                valor_r = existente["valor"]
+            else:
+                valor_r = abs(float(antigo[col_valor])) * pct_novo / 100
+
             data_r = (
                 date.fromisoformat(existente["data"])
                 if existente else hoje + timedelta(days=30)
             )
+            descricao_r = antigo["Descrição"]
+
+            if pct_novo < 100:
+                descricao_r = f"{descricao_r} ({pct_novo:g}%)"
+
             db.sincronizar_reembolso(
                 id_,
                 True,
-                antigo["Descrição"],
+                descricao_r,
                 valor_r,
                 cat_novo,
                 sub_valor,
@@ -549,6 +579,17 @@ def finalizar_salvamento(salvos, invalidos):
 def config_classificacao(opcoes_cat, opcoes_sub):
     return {
         "Reembolsável": st.column_config.CheckboxColumn("Reembolsável"),
+        "% Reemb.": st.column_config.NumberColumn(
+            "% Reemb.",
+            min_value=0,
+            max_value=100,
+            step=5,
+            format="%.0f",
+            help=(
+                "Percentual do valor que será reembolsado (0 a 100). "
+                "Só vale quando Reembolsável está marcado. Padrão: 50."
+            )
+        ),
         "Categoria": st.column_config.SelectboxColumn(
             "Categoria",
             options=opcoes_cat,
@@ -1044,6 +1085,7 @@ elif pagina == PAGINA_MOVIMENTACOES:
         tab_avista = pd.DataFrame(
             {
                 "Reembolsável": avista["reembolsavel"].astype(bool).values,
+                "% Reemb.": avista["reembolso_pct"].astype(float).values,
                 "Data": avista["data"].astype(str).values,
                 "Hora": avista["hora"].fillna("").values,
                 "Banco": avista["banco"].values,
@@ -1110,6 +1152,7 @@ elif pagina == PAGINA_MOVIMENTACOES:
         linhas_parcelas.append({
             "chave": chave,
             "Reembolsável": bool(g["reembolsavel"].any()),
+            "% Reemb.": float(g.iloc[0]["reembolso_pct"]),
             "Descrição": descricao_base,
             "Banco": ultima["banco"],
             "Parcela no mês": ", ".join(g["parcela"]),
