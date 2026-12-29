@@ -11,6 +11,7 @@ from services.pluggy import (
     carregar_investimentos
 )
 from services import database as db
+from services import regras as regras_db
 from services.compras import adicionar_data_compra, datas_de_compra
 from services.provisoes import ocorrencias_mes, proximas
 from services.dre import montar_dre, detalhar
@@ -101,6 +102,7 @@ def _pct_reembolso(valor):
 
 
 db.inicializar()
+regras_db.inicializar()
 
 st.sidebar.title("💰 Minhas Finanças")
 
@@ -281,6 +283,32 @@ db.garantir_categorias(nomes_pluggy, "pluggy")
 db.garantir_categorias(nomes_manuais, "manual")
 db.limpar_categorias_pluggy(nomes_pluggy | nomes_manuais)
 
+# ---------- regras de classificação ----------
+# Texto da descrição -> categoria/subcategoria. Valem para o passado e o
+# futuro. Prioridade: ajuste manual > regra > categoria da Pluggy.
+regras_cfg = regras_db.listar()
+mapa_regras = db.mapa_categorias()
+
+regra_por_id = {}
+for _r in regras_cfg:
+    if _r["categoria"] not in mapa_regras:
+        continue
+
+    _sub = _r["subcategoria"]
+    if _sub not in mapa_regras[_r["categoria"]]:
+        _sub = None
+
+    regra_por_id[_r["id"]] = {**_r, "subcategoria": _sub}
+
+regras_validas = list(regra_por_id.values())
+
+df["_desc_norm"] = (
+    df["descricao"].fillna("").map(regras_db.normalizar_texto)
+)
+df["regra_id"] = df["_desc_norm"].map(
+    lambda d: regras_db.encontrar(regras_validas, d)
+)
+
 
 def classificacao_de(transacao_id, origem_id, compra_chave=""):
     # Prioridade: ajuste da compra parcelada, depois da transação, depois
@@ -293,27 +321,62 @@ def classificacao_de(transacao_id, origem_id, compra_chave=""):
     )
 
 
-def categoria_final(transacao_id, origem_id, compra_chave, categoria_pluggy):
+def _tem_categoria_manual(cfg):
+    return bool(cfg) and bool(cfg.get("categoria")) and (
+        cfg["categoria"] != "Pendente"
+    )
+
+
+def categoria_final(
+    transacao_id,
+    origem_id,
+    compra_chave,
+    categoria_pluggy,
+    regra_id
+):
     c = classificacao_de(transacao_id, origem_id, compra_chave)
-    if c.get("categoria") and c["categoria"] != "Pendente":
+
+    if _tem_categoria_manual(c):
         return traduzir(c["categoria"])
+
+    if regra_id in regra_por_id:
+        return regra_por_id[regra_id]["categoria"]
+
     return categoria_pluggy
 
 
+def subcategoria_final(transacao_id, origem_id, compra_chave, regra_id):
+    c = classificacao_de(transacao_id, origem_id, compra_chave)
+
+    if _tem_categoria_manual(c):
+        return c.get("subcategoria") or SEM_SUB
+
+    if regra_id in regra_por_id:
+        return regra_por_id[regra_id]["subcategoria"] or SEM_SUB
+
+    return c.get("subcategoria") or SEM_SUB
+
+
 df["categoria"] = [
-    categoria_final(i, o, k, p)
-    for i, o, k, p in zip(
+    categoria_final(i, o, k, p, r)
+    for i, o, k, p, r in zip(
         df["id"],
         df["origem_id"],
         df["compra_chave"],
-        df["categoria_pluggy"]
+        df["categoria_pluggy"],
+        df["regra_id"]
     )
 ]
 df["categoria"] = df["categoria"].fillna(SEM_CAT)
 
 df["subcategoria"] = [
-    classificacao_de(i, o, k).get("subcategoria") or SEM_SUB
-    for i, o, k in zip(df["id"], df["origem_id"], df["compra_chave"])
+    subcategoria_final(i, o, k, r)
+    for i, o, k, r in zip(
+        df["id"],
+        df["origem_id"],
+        df["compra_chave"],
+        df["regra_id"]
+    )
 ]
 
 df["pessoa"] = [
@@ -330,6 +393,71 @@ df["reembolso_pct"] = [
     _pct_reembolso(classificacao_de(i, o, k).get("reembolso_pct"))
     for i, o, k in zip(df["id"], df["origem_id"], df["compra_chave"])
 ]
+
+base_reais = df[~df["projetada"].fillna(False).astype(bool)]
+
+
+def avaliar_regra(texto, categoria, subcategoria):
+    """Quantas movimentações a regra cobriria.
+
+    Retorna (afetadas, mantidas, chaves). Mantidas são as que têm ajuste
+    manual diferente e não mudam. Chaves são ajustes manuais iguais à
+    regra, que podem ser limpos para a regra passar a valer sozinha.
+    """
+    alvo = regras_db.normalizar_texto(texto)
+
+    if not alvo:
+        return 0, 0, []
+
+    sub = subcategoria or None
+    achadas = base_reais[
+        base_reais["_desc_norm"].str.contains(alvo, regex=False)
+    ]
+
+    afetadas = 0
+    mantidas = 0
+    chaves = set()
+
+    for i, o, k in zip(
+        achadas["id"],
+        achadas["origem_id"],
+        achadas["compra_chave"]
+    ):
+        chave_cfg = None
+        cfg = None
+
+        for chave in (k, i, o):
+            if chave and classificacoes.get(chave):
+                chave_cfg = chave
+                cfg = classificacoes[chave]
+                break
+
+        if not _tem_categoria_manual(cfg):
+            afetadas += 1
+        elif (
+            traduzir(cfg["categoria"]) == categoria
+            and (cfg.get("subcategoria") or None) == sub
+        ):
+            afetadas += 1
+            chaves.add(chave_cfg)
+        else:
+            mantidas += 1
+
+    return afetadas, mantidas, list(chaves)
+
+
+def texto_contagem_regra(afetadas, mantidas):
+    texto = (
+        f"Vale para {afetadas} movimentações (passadas e futuras)."
+    )
+
+    if mantidas:
+        texto += (
+            f" {mantidas} com ajuste manual diferente ficam como estão."
+        )
+
+    return texto
+
 
 hoje = date.today()
 
@@ -513,14 +641,41 @@ def aplicar_edicoes(original, editado, col_valor):
         )
         pct_antigo = _pct_reembolso(antigo["% Reemb."])
 
+        sub_antiga = (
+            None if antigo["Subcategoria"] == SEM_SUB
+            else antigo["Subcategoria"]
+        )
+        mudou_cat = (
+            cat_novo != antigo["Categoria"] or sub_valor != sub_antiga
+        )
+        tem_manual = _tem_categoria_manual(classificacoes.get(id_))
+
+        # Sem mudar a categoria, não congela a que veio da Pluggy ou da
+        # regra: assim ela continua acompanhando as regras.
+        if mudou_cat or tem_manual:
+            cat_salvar, sub_salvar = cat_novo, sub_valor
+        else:
+            cat_salvar, sub_salvar = "Pendente", None
+
         db.salvar_classificacao(
             id_,
-            cat_novo,
-            sub_valor,
+            cat_salvar,
+            sub_salvar,
             pessoa_nova,
             bool(novo["Reembolsável"]),
             pct_novo
         )
+
+        if mudou_cat:
+            st.session_state["sug_n"] = (
+                st.session_state.get("sug_n", 0) + 1
+            )
+            st.session_state["sugestao_regra"] = {
+                "n": st.session_state["sug_n"],
+                "texto": regras_db.sugerir_texto(antigo["Descrição"]),
+                "categoria": cat_novo,
+                "subcategoria": sub_valor
+            }
 
         if novo["Reembolsável"]:
             existente = db.buscar_reembolso(id_)
@@ -604,8 +759,8 @@ def config_classificacao(opcoes_cat, opcoes_sub):
         "Restaurar": st.column_config.CheckboxColumn(
             "Restaurar Pluggy",
             help=(
-                "Marque para apagar o ajuste e voltar à categoria "
-                "original da Pluggy."
+                "Marque para apagar o ajuste e voltar à regra (se "
+                "houver) ou à categoria original da Pluggy."
             )
         )
     }
@@ -1012,6 +1167,56 @@ elif pagina == PAGINA_MOVIMENTACOES:
     if mensagem:
         st.success(mensagem)
 
+    sug = st.session_state.get("sugestao_regra")
+
+    if sug:
+        with st.container(border=True):
+            sub_txt = (
+                f" › {sug['subcategoria']}" if sug["subcategoria"] else ""
+            )
+            st.markdown(
+                f"**Criar regra?** Você classificou como "
+                f"**{sug['categoria']}{sub_txt}**. Aplicar isso a todas "
+                "as movimentações cuja descrição contém:"
+            )
+            texto_sug = st.text_input(
+                "Texto da regra",
+                value=sug["texto"],
+                key=f"sug_texto_{sug['n']}",
+                label_visibility="collapsed"
+            )
+            afet, mant, chaves_sug = avaliar_regra(
+                texto_sug,
+                sug["categoria"],
+                sug["subcategoria"]
+            )
+            st.caption(texto_contagem_regra(afet, mant))
+
+            sb1, sb2, _ = st.columns([1.5, 1.5, 5])
+
+            if sb1.button("✅ Criar regra", key="sug_criar"):
+                if regras_db.criar(
+                    texto_sug,
+                    sug["categoria"],
+                    sug["subcategoria"]
+                ):
+                    regras_db.neutralizar_ajustes(chaves_sug)
+                    st.session_state.pop("sugestao_regra", None)
+                    st.session_state["ajuste_msg"] = (
+                        f"Regra criada: \"{texto_sug.strip()}\" → "
+                        f"{sug['categoria']}{sub_txt}."
+                    )
+                    st.rerun()
+                else:
+                    st.warning(
+                        "Texto vazio ou já existe uma regra com esse "
+                        "texto. Edite a existente em Cadastros > Regras."
+                    )
+
+            if sb2.button("Agora não", key="sug_dispensar"):
+                st.session_state.pop("sugestao_regra", None)
+                st.rerun()
+
     foco = st.session_state.get("mov_foco")
 
     if foco:
@@ -1237,10 +1442,17 @@ elif pagina == "🗃️ Cadastros":
 
     st.title("🗃️ Cadastros")
 
-    aba_cartoes, aba_categorias, aba_traducoes, aba_metas = st.tabs(
+    (
+        aba_cartoes,
+        aba_categorias,
+        aba_regras,
+        aba_traducoes,
+        aba_metas
+    ) = st.tabs(
         [
             "💳 Cartões",
             "🗂️ Categorias",
+            "📏 Regras",
             "🌐 Traduções",
             "🎯 Metas"
         ]
@@ -1533,6 +1745,133 @@ elif pagina == "🗃️ Cadastros":
                         escolhida["Id"],
                         escolhida["Descrição"]
                     )
+
+    # ---------------- regras ----------------
+    with aba_regras:
+        st.caption(
+            "Se a descrição da movimentação contiver o texto, ela entra na "
+            "categoria e subcategoria da regra. Vale para o passado e para "
+            "as novas. Ajuste manual numa movimentação vence a regra, e a "
+            "regra vence a categoria da Pluggy. Se mais de uma regra "
+            "combinar, vale a de texto mais longo. Maiúsculas e acentos "
+            "não importam."
+        )
+
+        st.subheader("Nova regra")
+
+        r1, r2, r3 = st.columns([3, 2, 2])
+        novo_texto = r1.text_input(
+            "Texto contido na descrição",
+            key="regra_texto"
+        )
+        nova_cat = r2.selectbox("Categoria", cats, key="regra_cat")
+        nova_subs = [SEM_SUB] + mapa.get(nova_cat, [])
+        nova_sub = r3.selectbox(
+            "Subcategoria",
+            nova_subs,
+            key=f"regra_sub_{nova_cat}"
+        )
+        nova_sub_valor = None if nova_sub == SEM_SUB else nova_sub
+
+        chaves_nova = []
+
+        if novo_texto.strip():
+            afet_n, mant_n, chaves_nova = avaliar_regra(
+                novo_texto,
+                nova_cat,
+                nova_sub_valor
+            )
+            st.caption(texto_contagem_regra(afet_n, mant_n))
+
+        if st.button("Criar regra", type="primary", key="regra_criar"):
+            if regras_db.criar(novo_texto, nova_cat, nova_sub_valor):
+                regras_db.neutralizar_ajustes(chaves_nova)
+                st.rerun()
+            else:
+                st.warning(
+                    "Texto vazio ou já existe uma regra com esse texto."
+                )
+
+        st.divider()
+        st.subheader(f"Regras cadastradas · {len(regras_cfg)}")
+
+        if not regras_cfg:
+            st.info("Nenhuma regra cadastrada.")
+
+        contagem_regras = base_reais["regra_id"].value_counts()
+
+        for r in regras_cfg:
+            qtd = int(contagem_regras.get(r["id"], 0))
+            valida = r["id"] in regra_por_id
+            destino = r["categoria"]
+
+            if r["subcategoria"]:
+                destino += f" › {r['subcategoria']}"
+
+            titulo = f'"{r["texto"]}" → {destino} · {qtd} mov.'
+
+            if not valida:
+                titulo = "⚠️ " + titulo
+
+            with st.expander(titulo):
+                if not valida:
+                    st.warning(
+                        "A categoria desta regra não existe mais, então "
+                        "ela está sendo ignorada. Escolha outra categoria "
+                        "ou exclua a regra."
+                    )
+
+                e1, e2, e3 = st.columns([3, 2, 2])
+                ed_texto = e1.text_input(
+                    "Texto",
+                    value=r["texto"],
+                    key=f'rg_t_{r["id"]}'
+                )
+                ed_cat_r = e2.selectbox(
+                    "Categoria",
+                    cats,
+                    index=indice(cats, r["categoria"]),
+                    key=f'rg_c_{r["id"]}'
+                )
+                ed_subs_r = [SEM_SUB] + mapa.get(ed_cat_r, [])
+                ed_sub_r = e3.selectbox(
+                    "Subcategoria",
+                    ed_subs_r,
+                    index=indice(ed_subs_r, r["subcategoria"]),
+                    key=f'rg_s_{r["id"]}_{ed_cat_r}'
+                )
+                ed_sub_valor = (
+                    None if ed_sub_r == SEM_SUB else ed_sub_r
+                )
+
+                rb1, rb2, _ = st.columns([1.5, 1.5, 5])
+
+                if rb1.button("💾 Salvar", key=f'rg_save_{r["id"]}'):
+                    if regras_db.atualizar(
+                        r["id"],
+                        ed_texto,
+                        ed_cat_r,
+                        ed_sub_valor
+                    ):
+                        _, _, chaves_ed = avaliar_regra(
+                            ed_texto,
+                            ed_cat_r,
+                            ed_sub_valor
+                        )
+                        regras_db.neutralizar_ajustes(chaves_ed)
+                        st.rerun()
+                    else:
+                        st.warning(
+                            "Texto vazio ou já existe outra regra com "
+                            "esse texto."
+                        )
+
+                rb2.button(
+                    "🗑️ Excluir",
+                    key=f'rg_del_{r["id"]}',
+                    on_click=regras_db.excluir,
+                    args=(r["id"],)
+                )
 
     # ---------------- traduções ----------------
     with aba_traducoes:
