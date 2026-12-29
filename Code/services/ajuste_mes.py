@@ -1,3 +1,5 @@
+import pandas as pd
+
 from services.database import conectar
 
 
@@ -12,7 +14,6 @@ def inicializar():
 
 
 def listar():
-    """{chave: deslocamento em meses} em relação ao mês automático."""
     with conectar() as conn:
         linhas = conn.execute(
             "SELECT chave, meses FROM ajuste_mes"
@@ -37,3 +38,44 @@ def salvar(chave, meses):
             "VALUES (?, ?)",
             (chave, int(meses))
         )
+
+
+def rotulo(periodo_txt):
+    """'2027-01' vira '01/2027'. Vazio se nao for um periodo valido."""
+    texto = str(periodo_txt)
+
+    if len(texto) < 7 or texto == "NaT":
+        return ""
+
+    return f"{texto[5:7]}/{texto[:4]}"
+
+
+def indice(texto):
+    """Numero de meses desde o ano 0. Aceita '2027-01' e '01/2027'."""
+    texto = str(texto)
+
+    if "/" in texto:
+        return int(texto[3:7]) * 12 + int(texto[:2]) - 1
+
+    return int(texto[:4]) * 12 + int(texto[5:7]) - 1
+
+
+def deslocamento(periodo_auto, novo_rotulo):
+    """Quantos meses separam o mes automatico do mes escolhido."""
+    return indice(novo_rotulo) - indice(periodo_auto)
+
+
+def aplicar(periodo, chaves, ajustes):
+    """Soma o deslocamento salvo a cada periodo.
+
+    periodo: Series de Period mensal. chaves: lista com a chave de cada
+    linha, na mesma ordem. ajustes: dicionario de listar().
+    """
+    deslocamentos = [int(ajustes.get(chave, 0)) for chave in chaves]
+
+    novos = [
+        p + d if (pd.notna(p) and d) else p
+        for p, d in zip(periodo, deslocamentos)
+    ]
+
+    return pd.Series(novos, index=periodo.index, dtype="period[M]")
