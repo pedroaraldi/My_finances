@@ -9,6 +9,9 @@ PADRAO_PARCELA = re.compile(
     re.IGNORECASE
 )
 
+# "Airbnb * Hmqwtq3rsj 1/6": o banco põe n/total no fim da descrição.
+FINAL_PARCELA = re.compile(r"\s*\b\d{1,2}\s*/\s*\d{1,2}\s*$")
+
 
 def _inteiro(x):
     try:
@@ -35,10 +38,24 @@ def extrair_parcela(descricao, numero=None, total=None):
     return None, None
 
 
+def limpar_descricao(descricao):
+    """Descrição sem a indicação de parcela ("parcela 2/6" ou "2/6" no fim)."""
+    texto = PADRAO_PARCELA.sub("", str(descricao or ""))
+    texto = FINAL_PARCELA.sub("", texto)
+    return texto.strip(" -")
+
+
 def normalizar(descricao):
-    texto = PADRAO_PARCELA.sub("", descricao or "").lower()
+    texto = limpar_descricao(descricao).lower()
     texto = re.sub(r"[^a-z0-9à-ÿ ]+", " ", texto)
     return re.sub(r"\s+", " ", texto).strip()
+
+
+def chave_compra(conta, descricao, total, valor):
+    return (
+        f"{conta}|{normalizar(descricao)}|{int(total)}|"
+        f"{int(round(abs(valor)))}"
+    )
 
 
 def somar_meses(d, k):
@@ -47,6 +64,86 @@ def somar_meses(d, k):
     mes = m % 12 + 1
     dia = min(d.day, calendar.monthrange(ano, mes)[1])
     return date(ano, mes, dia)
+
+
+def alinhar_datas(df):
+    """Coloca cada parcela no mês certo, pelo número da parcela.
+
+    As datas que a Pluggy manda nas parcelas não seguem o ciclo da
+    fatura (algumas vêm no fechamento, outras no dia da compra). Aqui a
+    1ª parcela fica na data da compra e a parcela N fica N-1 meses
+    depois. A data original da Pluggy é guardada em data_original.
+
+    Casos ambíguos (várias compras iguais do mesmo estabelecimento, ou
+    sem a 1ª parcela e com datas diferentes) mantêm a data da Pluggy.
+    """
+    df = df.copy()
+
+    if "data_original" not in df.columns:
+        df["data_original"] = df["data"]
+
+    valido = (
+        (df["tipo_conta"] == "Crédito")
+        & (df["valor"] < 0)
+        & df["parcela_n"].notna()
+        & df["parcela_t"].notna()
+        & df["data"].notna()
+    )
+
+    if not valido.any():
+        return df
+
+    sub = df[valido]
+    chaves = pd.Series(
+        [
+            chave_compra(a, d, t, v)
+            for a, d, t, v in zip(
+                sub["account_id"],
+                sub["descricao"],
+                sub["parcela_t"],
+                sub["valor"]
+            )
+        ],
+        index=sub.index
+    )
+
+    remover = []
+
+    for _, indices in chaves.groupby(chaves).groups.items():
+        grupo = df.loc[list(indices)]
+
+        # Mesma parcela, mesma data: o banco listou duas vezes.
+        repetida = grupo.duplicated(
+            subset=["parcela_n", "data"],
+            keep="first"
+        )
+
+        if repetida.any():
+            remover.extend(grupo.index[repetida])
+            grupo = grupo[~repetida]
+
+        # Mesmo número com datas diferentes: compras diferentes.
+        if grupo["parcela_n"].duplicated().any():
+            continue
+
+        primeiras = grupo[grupo["parcela_n"].astype(int) == 1]
+
+        if len(primeiras):
+            if primeiras["data"].nunique() > 1:
+                continue
+            ancora = primeiras["data"].iloc[0]
+        elif grupo["data"].nunique() == 1:
+            ancora = grupo["data"].iloc[0]
+        else:
+            continue
+
+        for i, n in zip(grupo.index, grupo["parcela_n"]):
+            df.at[i, "data"] = somar_meses(ancora, int(n) - 1)
+
+    if remover:
+        df = df.drop(index=remover)
+
+    return df
 
 
 def marcar_parcelas(df):
@@ -86,7 +183,7 @@ def marcar_parcelas(df):
     df["projetada"] = False
     df["origem_id"] = df["id"]
 
-    return df
+    return alinhar_datas(df)
 
 
 def projetar(df):
@@ -101,7 +198,7 @@ def projetar(df):
         return df.iloc[0:0]
 
     cartao["chave"] = [
-        f"{a}|{normalizar(d)}|{int(t)}|{int(abs(v))}"
+        chave_compra(a, d, t, v)
         for a, d, t, v in zip(
             cartao["account_id"],
             cartao["descricao"],
@@ -118,9 +215,7 @@ def projetar(df):
         n_ultima = int(ultima["parcela_n"])
         total = int(ultima["parcela_t"])
         existentes = set(grupo["parcela_n"].astype(int))
-        base_desc = PADRAO_PARCELA.sub(
-            "", str(ultima["descricao"])
-        ).strip(" -")
+        base_desc = limpar_descricao(ultima["descricao"])
 
         for n in range(n_ultima + 1, total + 1):
             if n in existentes:
