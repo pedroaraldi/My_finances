@@ -80,6 +80,17 @@ def inicializar():
                 "ALTER TABLE classificacoes ADD COLUMN subcategoria TEXT"
             )
 
+        if "reembolso_pct" not in colunas:
+            conn.execute(
+                "ALTER TABLE classificacoes ADD COLUMN reembolso_pct REAL"
+            )
+            # Itens já marcados mantêm 100% (valor atual); os demais
+            # começam no padrão de 50%.
+            conn.execute(
+                "UPDATE classificacoes SET reembolso_pct = "
+                "CASE WHEN reembolsavel = 1 THEN 100 ELSE 50 END"
+            )
+
 
 # ---------- classificações ----------
 
@@ -88,25 +99,29 @@ def salvar_classificacao(
     categoria,
     subcategoria,
     pessoa,
-    reembolsavel
+    reembolsavel,
+    reembolso_pct=50.0
 ):
     with conectar() as conn:
         conn.execute("""
             INSERT INTO classificacoes
-            (transacao_id, categoria, subcategoria, pessoa, reembolsavel)
-            VALUES (?, ?, ?, ?, ?)
+            (transacao_id, categoria, subcategoria, pessoa,
+             reembolsavel, reembolso_pct)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(transacao_id)
             DO UPDATE SET
                 categoria = excluded.categoria,
                 subcategoria = excluded.subcategoria,
                 pessoa = excluded.pessoa,
-                reembolsavel = excluded.reembolsavel
+                reembolsavel = excluded.reembolsavel,
+                reembolso_pct = excluded.reembolso_pct
         """, (
             transacao_id,
             categoria,
             subcategoria,
             pessoa,
-            int(reembolsavel)
+            int(reembolsavel),
+            float(reembolso_pct)
         ))
 
 
@@ -122,14 +137,15 @@ def buscar_classificacoes():
     with conectar() as conn:
         cursor = conn.execute(
             "SELECT transacao_id, categoria, subcategoria, "
-            "pessoa, reembolsavel FROM classificacoes"
+            "pessoa, reembolsavel, reembolso_pct FROM classificacoes"
         )
         return {
             row["transacao_id"]: {
                 "categoria": row["categoria"],
                 "subcategoria": row["subcategoria"],
                 "pessoa": row["pessoa"],
-                "reembolsavel": bool(row["reembolsavel"])
+                "reembolsavel": bool(row["reembolsavel"]),
+                "reembolso_pct": row["reembolso_pct"]
             }
             for row in cursor.fetchall()
         }
