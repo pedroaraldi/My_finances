@@ -47,6 +47,31 @@ def _linhas_dict(dicionario, sinal, bloco):
     ]
 
 
+def _linhas_reembolso(prov_reembolso, bloco):
+    if not prov_reembolso:
+        return []
+
+    total = sum(prov_reembolso.values())
+    linhas = [("linha", "      REEMBOLSO", total, bloco, "REEMBOLSO", None)]
+    ordenado = sorted(
+        prov_reembolso.items(),
+        key=lambda kv: abs(kv[1]),
+        reverse=True
+    )
+
+    for cat, valor in ordenado:
+        linhas.append((
+            "sub",
+            f"            ↳ {cat}",
+            valor,
+            bloco,
+            "REEMBOLSO",
+            cat
+        ))
+
+    return linhas
+
+
 def _eh_parcela(d):
     if "parcela" not in d.columns:
         return pd.Series(False, index=d.index)
@@ -84,10 +109,12 @@ def montar_dre(
     prov_entradas=None,
     prov_saidas=None,
     mostrar_sub=False,
-    sem_sub="(sem subcategoria)"
+    sem_sub="(sem subcategoria)",
+    prov_reembolso=None
 ):
     prov_entradas = prov_entradas or {}
     prov_saidas = prov_saidas or {}
+    prov_reembolso = prov_reembolso or {}
 
     d = df[~df["ignorar"]]
     credito = d["tipo_conta"] == "Crédito"
@@ -155,8 +182,10 @@ def montar_dre(
 
     saldo_projetado = saldo
 
-    if prov_entradas or prov_saidas:
-        total_pe = sum(prov_entradas.values())
+    if prov_entradas or prov_saidas or prov_reembolso:
+        total_pe = (
+            sum(prov_entradas.values()) + sum(prov_reembolso.values())
+        )
         total_ps = sum(prov_saidas.values())
         saldo_projetado = saldo + total_pe - total_ps
 
@@ -164,6 +193,7 @@ def montar_dre(
             "titulo", "PROVISIONADO A RECEBER", total_pe,
             "PROV_ENTRADA", None, None
         ))
+        linhas += _linhas_reembolso(prov_reembolso, "PROV_ENTRADA")
         linhas += _linhas_dict(prov_entradas, 1, "PROV_ENTRADA")
         linhas.append((
             "titulo", "PROVISIONADO A PAGAR", -total_ps,
