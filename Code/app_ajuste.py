@@ -117,6 +117,44 @@ TROCAS = [
         "        )\n\n"
         "        with st.form(\"form_avista\"):",
     ),
+    (
+        "    prov_ent = {}\n    prov_sai = {}\n",
+        "    prov_ent = {}\n    prov_sai = {}\n    prov_reemb = {}\n",
+    ),
+    (
+        "        alvo = prov_ent if o[\"tipo\"] == \"Entrada\" else prov_sai\n",
+        "        if o['tipo'] == 'Entrada' and o['origem'] == 'Reembolso':\n"
+        "            prov_reemb[chave] = prov_reemb.get(chave, 0) + o['valor']\n"
+        "            continue\n\n"
+        "        alvo = prov_ent if o[\"tipo\"] == \"Entrada\" else prov_sai\n",
+    ),
+    (
+        "        prov_sai,\n        True,\n        SEM_SUB\n    )",
+        "        prov_sai,\n        True,\n        SEM_SUB,\n        prov_reembolso=prov_reemb\n    )",
+    ),
+    (
+        "                    cat_sel is None\n"
+        "                    or (o[\"categoria\"] or SEM_CAT) == cat_sel\n",
+        "                    cat_sel is None\n"
+        "                    or (\n"
+        "                        (\n"
+        "                            o['origem'] == 'Reembolso'\n"
+        "                            and tipo_p == 'Entrada'\n"
+        "                            and (\n"
+        "                                sub_sel is None\n"
+        "                                or (o['categoria'] or SEM_CAT) == sub_sel\n"
+        "                            )\n"
+        "                        )\n"
+        "                        if cat_sel == 'REEMBOLSO' and tipo_p == 'Entrada'\n"
+        "                        else (\n"
+        "                            not (\n"
+        "                                o['origem'] == 'Reembolso'\n"
+        "                                and tipo_p == 'Entrada'\n"
+        "                            )\n"
+        "                            and (o['categoria'] or SEM_CAT) == cat_sel\n"
+        "                        )\n"
+        "                    )\n",
+    ),
 ]
 
 fonte = ORIGEM.read_text(encoding="utf-8")
